@@ -187,6 +187,32 @@ def _section_ffmpeg_input_args() -> List[str]:
     ]
 
 
+def parse_timestamp(ts: str) -> float:
+    """Parse HH:MM:SS, MM:SS or plain seconds into float seconds.
+    Raises ValueError for invalid format.
+    """
+    raw = str(ts or "").strip()
+    if not raw:
+        raise ValueError("Timestamp is empty")
+    parts = raw.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"Invalid timestamp: {ts!r}")
+    try:
+        values = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"Invalid timestamp: {ts!r}")
+    for value in values:
+        if value < 0:
+            raise ValueError(f"Timestamp cannot be negative: {ts!r}")
+    for value in values[1:]:
+        if value >= 60:
+            raise ValueError(f"Minutes and seconds must be below 60: {ts!r}")
+    seconds = 0.0
+    for value in values:
+        seconds = seconds * 60 + value
+    return seconds
+
+
 def _format_for(fmt: str) -> str:
     """Map our '720' / '1080' shorthand to a yt-dlp selector that preserves original audio."""
     try:
@@ -521,8 +547,13 @@ def download_youtube_local(
     fmt: str = "1080",
     out_dir: Optional[str] = None,
     progress_hook: Optional[Callable] = None,
+    source_start_sec: Optional[float] = None,
+    source_end_sec: Optional[float] = None,
 ) -> str:
     """Download a remote URL or return a local file path unchanged.
+
+    When source_start_sec and source_end_sec are provided, downloads the full video
+    and then cuts it to the specified range using ffmpeg.
 
     Metadata is exposed through get_last_download_info() and is reset at the
     start of every call, including the local-file early return, so it always
@@ -567,19 +598,36 @@ def download_youtube_local(
 
     is_instagram = "instagram.com" in video_url.lower() or "instagr.am" in video_url.lower()
     print(f"[download/local] {video_url} @ {fmt}p -> {download_dir}/", flush=True)
+    
+    # Build base filename with range suffix if applicable
+    base_template = "source_%(id)s_{fmt}p"
+    if source_start_sec is not None or source_end_sec is not None:
+        start_str = f"{int(source_start_sec or 0)}"
+        end_str = f"{int(source_end_sec)}" if source_end_sec else "end"
+        base_template = f"source_%(id)s_{fmt}p_{start_str}-{end_str}"
+    
     ydl_opts = {
         "format": "bv*+ba/b" if is_instagram else _format_for(fmt),
         "format_sort": CLIPPER_FORMAT_SORT,
-        "outtmpl": os.path.join(download_dir, f"source_%(id)s_{fmt}p.%(ext)s"),
+        "outtmpl": os.path.join(download_dir, f"{base_template}.%(ext)s"),
         "merge_output_format": "mp4",
-        # Warnings stay on: they are the only sign that the JS challenge failed and YouTube throttled the download.
         "quiet": True,
         "noprogress": False,
         "noplaylist": True,
         "playlist_items": "1",
         "match_filter": reject_active_livestream_filter,
+        "ffmpeg_location": "/opt/homebrew/bin/ffmpeg",
         **YTDLP_DOWNLOAD_TUNING,
     }
+    
+    # Add download_ranges callback for time-range downloading
+    if source_start_sec is not None or source_end_sec is not None:
+        def make_range_callback(start_s, end_s):
+            def range_callback(info_dict, ydl):
+                return [{"start_time": start_s or 0.0, "end_time": end_s or float('inf')}]
+            return range_callback
+        ydl_opts["download_ranges"] = make_range_callback(source_start_sec, source_end_sec)
+        print(f"[download/local] requesting range: {source_start_sec or 0}s -> {source_end_sec or 'end'}", flush=True)
     _apply_clip_cookie_opt(ydl_opts)
     if progress_hook:
         ydl_opts["progress_hooks"] = [progress_hook]
