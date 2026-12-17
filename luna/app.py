@@ -2163,6 +2163,7 @@ def _save_project_to_vault(
                     "score", "caption", "start_time", "end_time", "quality",
                     "aspect_ratio", "thumbnail", "burned_captions", "hook_5s", "cue_spans",
                     "clip_mode", "signal_tags",
+                    "boundary_warning", "boundary_flags", "boundary_opening", "boundary_closing",
                 ]:
                     if is_zero_api_item and extra_k in ("score", "caption"):
                         continue

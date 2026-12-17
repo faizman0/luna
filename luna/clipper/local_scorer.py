@@ -21,6 +21,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .text_boundaries import (
+    boundary_flags,
     detect_content_type,
     ends_sentence,
     has_hanging_ending,
@@ -1137,6 +1138,8 @@ def score_segments_locally(
             "_has_scene_gap": (p_big_gap[ref_end] - p_big_gap[ref_start]) > 0,
             "_is_full": span >= min_req,
             "_tokens": tok_union,
+            "_first_idx": ref_start,
+            "_last_idx": ref_end,
         })
         return span
 
@@ -1152,7 +1155,9 @@ def score_segments_locally(
         )
         max_expand = soft_max_s if opens_with_question else eff_max_s
         if is_auto_wide:
-            target_sweet_spot = min_req + 0.36 * max(0.0, eff_max_s - min_req)
+            # Talk/podcast completeness: aim mid-range (~47s at 20-70 auto),
+            # not the old short bias that stopped before the payoff.
+            target_sweet_spot = min_req + (0.55 if content_type == "talk" else 0.36) * max(0.0, eff_max_s - min_req)
         else:
             target_sweet_spot = min_req + 0.55 * max(0.0, eff_max_s - min_req)
 
@@ -1166,7 +1171,7 @@ def score_segments_locally(
             # instead of stretching endlessly; stories still run up to target_sweet_spot/max_expand.
             natural_early_stop = (
                 is_auto_wide
-                and cur_dur >= min_req + 2.0
+                and cur_dur >= (35.0 if content_type == "talk" else min_req + 2.0)
                 and (not opens_with_question or end_idx > start_idx + 1)
                 and _is_natural_break(end_idx)
                 and not is_question_ending(cur_txt)
@@ -1195,6 +1200,7 @@ def score_segments_locally(
             min_s=min_req,
             target_max_s=eff_max_s,
             soft_max_s=soft_max_s,
+            hard_max_s=90.0 if is_auto_wide else soft_max_s,
             window_start=win_lo,
             window_stop=win_hi,
         )
@@ -1306,6 +1312,7 @@ def score_segments_locally(
                 min_s=min_req,
                 target_max_s=eff_max_s,
                 soft_max_s=soft_max_s,
+                hard_max_s=90.0 if is_auto_wide else soft_max_s,
             )
             _append_candidate(ref_s, ref_e, forced_peak=pt)
 
@@ -1550,6 +1557,14 @@ def score_segments_locally(
             "clip_mode": "zero_api",
             "signal_tags": c.get("signal_tags") or ["Moment Peak"],
             "_rank_score": round(float(c["_raw_rank"]), 4),
+            "boundary_flags": boundary_flags(segments, c["_first_idx"], c["_last_idx"])
+            if isinstance(c.get("_first_idx"), int) and isinstance(c.get("_last_idx"), int)
+            else [],
+            "boundary_warning": bool(
+                boundary_flags(segments, c["_first_idx"], c["_last_idx"])
+            )
+            if isinstance(c.get("_first_idx"), int) and isinstance(c.get("_last_idx"), int)
+            else False,
         }
         for c in chosen[:num_clips]
     ]
@@ -1606,9 +1621,10 @@ def build_signal_anchor_candidates(
             min_s=eff_min,
             target_max_s=eff_max,
             soft_max_s=soft_max,
+            hard_max_s=90.0,
         )
-        s_t = round(max(0.0, float(segments[rf]["start"]) - 0.15), 2)
-        e_t = round(min(duration or float(segments[rl]["end"]) + 0.35, float(segments[rl]["end"]) + 0.35), 2)
+        s_t = round(max(0.0, float(segments[rf]["start"]) - 0.25), 2)
+        e_t = round(min(duration or float(segments[rl]["end"]) + 0.50, float(segments[rl]["end"]) + 0.50), 2)
         if e_t - s_t < eff_min * 0.85:
             continue
         if _overlaps(s_t, e_t, existing_highlights) or _overlaps(s_t, e_t, added):
@@ -1636,5 +1652,7 @@ def build_signal_anchor_candidates(
             "_full_text": full_txt[:750],
             "_from_signal_anchor": True,
             "_moment_type": "climax",
+            "boundary_flags": boundary_flags(list(segments), rf, rl),
+            "boundary_warning": bool(boundary_flags(list(segments), rf, rl)),
         })
     return added

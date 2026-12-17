@@ -297,6 +297,11 @@ def generate_shorts(
         "max_clip_s": eff_max_clip_s,
         "polish_boundaries": True,
     }
+    # Auto mode: completeness wins over brevity — payoff extensions may run
+    # to a 90s hard cap instead of truncating at the 78s soft cap. Custom
+    # duration mode respects the user's own bounds.
+    if str(clip_duration_mode or "auto").strip().lower() != "custom":
+        hl_kwargs["hard_max_s"] = 90.0
     if heatmap:
         hl_kwargs["heatmap"] = heatmap
     chapters = info.get("chapters") or meta_info.get("chapters") or []

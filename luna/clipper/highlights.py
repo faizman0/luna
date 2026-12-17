@@ -31,6 +31,7 @@ from .local_scorer import (
     score_segments_locally,
 )
 from .text_boundaries import (
+    boundary_flags,
     detect_content_type,
     refine_clip_segment_bounds,
     segment_topics_texttiling,
@@ -48,8 +49,8 @@ SOFT_GRACE_SECONDS = 8.0
 WINDOW_CHARS = 16_000
 WINDOW_OVERLAP_SEGMENTS = 16
 ATTEMPTS = 3
-LEAD_IN = 0.15
-TAIL_OUT = 0.35
+LEAD_IN = 0.25
+TAIL_OUT = 0.50
 
 _REACTION_LABELS: Dict[str, str] = {
     "laugh": "LAUGH",
@@ -71,7 +72,7 @@ Pick {count} distinct viral-potential clips spread across this section (return a
 - Strictly REJECT: boring greetings/intros (especially 0:00-0:45 channel plugs or "welcome back"), sponsor reads, promo codes, "like & subscribe" reminders, or bland summaries.
 - Open immediately on a hook, tension line, provocative question, or story turn (skip dead throat-clearing preamble).
 - Deliver ONE complete moment/arc and close STRICTLY AFTER the payoff, answer, or punchline resolves (never stop on an unanswered question or right before a "tapi/karena/makanya/but/because" continuation).
-- Match duration naturally to the moment within {low:.0f} to {high:.0f} seconds (hard min {min_s:.0f}s; soft cap {soft_high:.0f}s strictly to finish a punchline cleanly). Let snappy punchlines stay concise (20-35s) and full stories play out naturally (40-70s) without artificial padding.
+- Match duration naturally to the moment within {low:.0f} to {high:.0f} seconds (hard min {min_s:.0f}s; soft cap {soft_high:.0f}s to finish the payoff cleanly). COMPLETENESS BEATS BREVITY: for talk/podcast insight or story moments target 35-60s and include the setup question, the example/numbers, and the conclusion; 20-35s is only for self-contained punchlines or gaming climaxes. Never stop at the first clean sentence if the payoff, example, or conclusion lands a few lines later, even past a short listener reaction ("Iya.", "Oke.", "Yeah.").
 {strategy_instruction}- Does not overlap another clip you pick.
 {focus_instruction}
 Score each clip honestly using four 0-25 sub-scores (`hook_score` first 3s scroll-stop power, `emotion_score` reaction/humor/tension/stakes, `payoff_score` strong resolution/twist, `standalone_score` understandable to a total stranger) and set `"score"` to their sum (0-100).
@@ -106,7 +107,7 @@ Select up to {num_clips} BEST, non-overlapping, diverse viral clips from the can
 Rules:
 - Read EVERY candidate's actual `transcript` text carefully. Judge by the real spoken words and audience signals (`replayed_pct`, `reactions`, `audio_peak`), NEVER blindly trust Stage 1 titles or scores.
 - Prioritize irresistible opening hooks (strong first 1-2 lines), genuine emotion/humor/conflict/twists, high stakes, and complete satisfying endings.
-- Ruthlessly drop candidates whose `transcript` turns out to be dull filler, slow small-talk, sponsor/promo plugs, generic channel intros, or cuts off before the payoff.
+- Ruthlessly drop candidates whose `transcript` turns out to be dull filler, slow small-talk, sponsor/promo plugs, generic channel intros, or cuts off before the payoff. Use `context_before`/`context_after` and `boundary_flags`: if the payoff or setup clearly sits in the context outside the clip, penalize that candidate heavily versus a complete one.
 - Notice `source="audience_peak"` candidates are high-retention spikes detected directly from viewer replays/reactions: promote them if the transcript proves a real viral moment, or reject them if it is an ad/intro.
 - Maximize variety: avoid picking two clips covering the same repeated point unless no better distinct moments remain.
 {focus_rule}{language_instruction}
@@ -140,20 +141,21 @@ Unused Transcript Excerpts:
 BOUNDARY_POLISH_PROMPT = """You are the Finishing Editor polishing exact start (`first`) and end (`last`) segment boundaries for {num_clips} selected short-form clips.
 
 For each clip below, you are given:
-- `[BEFORE]`: up to 6 segments right before the current start
+- `[BEFORE]`: transcript right before the current start (about 20 seconds)
 - `[CLIP]`: the currently selected segments (marked `first`..`last`)
-- `[AFTER]`: up to 10 segments right after the current end
-
-Your ONLY job is to tighten or extend `first` and `last` so EVERY clip opens on an immediate scroll-stopping hook and finishes its thought/punchline completely:
+- `[AFTER]`: transcript right after the current end (about 30 seconds)
+{qa_note}
+Your ONLY job is to extend or tighten `first` and `last` so EVERY clip opens with its setup and finishes its thought/punchline completely. COMPLETENESS BEATS BREVITY: a complete 50s clip always wins over a truncated 30s clip. Do not stop at the first clean sentence.
 1. OPENING (`first`): Look at the first 1-3 lines of `[CLIP]` and `[BEFORE]`.
-   - If `[CLIP]` begins mid-sentence, with an orphan tail, or misses a 1-2 line question/setup/hook inside `[BEFORE]`, pull `first` earlier into `[BEFORE]`.
-   - Conversely, if `[CLIP]` starts with dead throat-clearing or weak filler preamble ("jadi gini ya guys...", "oke lanjut...", "sebenarnya waktu itu kan...") right before the actual hook/conflict line inside `[CLIP]`, advance `first` forward so the clip opens straight on the sharp hook (keeping duration >= {min_s:.0f}s). Never pull in unrelated banter.
-2. ENDING (`last`): If `[CLIP]` ends mid-explanation, on an unanswered question, on a short setup ("Oke.", "Semenit."), or right before `[AFTER]` delivers the "tapi/karena/makanya/but/because" payoff or punchline, extend `last` into `[AFTER]` until the speaker genuinely lands the point.
-3. DURATION: Keep each clip between {low:.0f}s and {high:.0f}s (allowing up to {soft_high:.0f}s soft tolerance strictly so the final sentence/punchline completes naturally). Do not make clips shorter than {min_s:.0f}s.
-4. Keep `first` and `last` strictly within the segment numbers shown for that clip. If the existing bounds are already crisp and complete, return the exact same `first` and `last`.
+   - If `[CLIP]` begins mid-sentence, with an orphan tail, a backchannel ("Hmm.", "Iya.", "Yeah."), or misses the question/setup the opening answer refers to inside `[BEFORE]`, pull `first` earlier into `[BEFORE]` until a stranger understands what is being answered.
+   - Conversely, if `[CLIP]` starts with dead throat-clearing or weak filler preamble ("jadi gini ya guys...", "oke lanjut...", "sebenarnya waktu itu kan...") right before the actual hook/conflict line inside `[CLIP]`, advance `first` forward so the clip opens straight on the sharp hook (keeping duration >= {min_s:.0f}s). Never remove a setup question or context the payoff depends on. Never pull in unrelated banter.
+2. ENDING (`last`): If `[CLIP]` ends mid-explanation, on an unanswered question, on a short setup ("Oke.", "Semenit.", "I'm not even joking."), on a backchannel ("Iya.", "Gitu.", "Yeah."), or right before `[AFTER]` delivers the payoff, example, numbers, conclusion, or punchline — including after a short listener reaction in between ("...gitu. Iya. Sedangkan...") — extend `last` into `[AFTER]` until the speaker genuinely lands the point. This applies even when the current ending is a grammatically clean sentence: clean is not complete.
+3. DURATION: Keep each clip between {low:.0f}s and {high:.0f}s, allowing up to {soft_high:.0f}s when strictly needed so the payoff/example/conclusion completes naturally. A 45-65s complete talk clip is preferred over a 25-35s truncated one. Do not make clips shorter than {min_s:.0f}s. Stop extending once the point has landed; do not absorb the next topic.
+4. Keep `first` and `last` strictly within the segment numbers shown for that clip. If the existing bounds are already complete, return the exact same `first` and `last`.
+5. For each clip also return `opening_quote` and `closing_quote`: the exact verbatim first and last spoken words of your chosen bounds, copied character-for-character from the transcript lines, plus `story_complete` (true only if a stranger gets the full setup-to-payoff arc) and a one-line `reason`.
 
 Answer with JSON only:
-{{"polished": [{{"id": <clip id>, "first": <int>, "last": <int>}}]}}
+{{"polished": [{{"id": <clip id>, "first": <int>, "last": <int>, "opening_quote": "<verbatim>", "closing_quote": "<verbatim>", "story_complete": true, "reason": "..."}}]}}
 
 Clips to polish:
 {blocks}
@@ -360,6 +362,7 @@ def _to_highlight(
     min_clip_s: float = MIN_CLIP_SECONDS,
     max_clip_s: float = MAX_CLIP_SECONDS,
     soft_max_s: float = SOFT_MAX_CLIP_SECONDS,
+    hard_max_s: Optional[float] = None,
 ) -> Optional[Dict]:
     """Turn segment numbers into a clip on segment boundaries, inside the length limits."""
     if not allow_incomplete:
@@ -372,7 +375,9 @@ def _to_highlight(
     first, last = max(first, window.start), min(last, window.stop - 1)
     if first > last:
         return None
-    # Snap start/end to clean complete sentences, avoiding mid-question/hanging cuts and blind chops.
+    # Snap start/end to clean complete sentences, avoiding mid-question/hanging
+    # cuts and blind chops. Refinement may cross the Stage-1 window edge: a
+    # payoff just outside the window must not be truncated by window bounds.
     first, last = refine_clip_segment_bounds(
         segments,
         first,
@@ -380,8 +385,9 @@ def _to_highlight(
         min_s=min_clip_s,
         target_max_s=max_clip_s,
         soft_max_s=soft_max_s,
-        window_start=window.start,
-        window_stop=window.stop,
+        hard_max_s=hard_max_s,
+        window_start=0,
+        window_stop=len(segments),
     )
     # A little air around the words so the first and last syllables are not clipped,
     # while skipping clamp if neighbouring auto-captions intentionally overlap.
@@ -442,6 +448,8 @@ def _to_highlight(
         "_closing_text": close_txt,
         "_full_text": full_txt,
         "_moment_type": moment_type,
+        "boundary_flags": boundary_flags(segments, first, last),
+        "boundary_warning": bool(boundary_flags(segments, first, last)),
     }
 
 
@@ -452,8 +460,9 @@ def _drop_overlaps(highlights: List[Dict]) -> List[Dict]:
         length = h["end_time"] - h["start_time"]
         if length <= 0:
             continue
+        # <=0.75s overlap is just lead-in/tail-out air between adjacent clips.
         if all(
-            min(h["end_time"], k["end_time"]) - max(h["start_time"], k["start_time"]) <= 0.0
+            min(h["end_time"], k["end_time"]) - max(h["start_time"], k["start_time"]) <= 0.75
             for k in kept
         ):
             kept.append(h)
@@ -564,6 +573,7 @@ def _global_rank_candidates(
     video_title: str = "",
     reaction_tags_by_seg: Optional[Dict[int, List[str]]] = None,
     audio_surge_segs: Optional[Set[int]] = None,
+    segments: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """Stage 2 Head-Editor ranking across all candidates reading full clip transcripts and signals."""
     if len(candidates) <= 1:
@@ -610,6 +620,20 @@ def _global_rank_candidates(
             "title": h.get("title", ""),
             "transcript": transcript_body,
         }
+        if segments and isinstance(f_idx, int) and isinstance(l_idx, int):
+            before = " ".join(
+                str(segments[i]["text"]) for i in range(max(0, f_idx - 2), f_idx)
+            )[:240]
+            after = " ".join(
+                str(segments[i]["text"])
+                for i in range(l_idx + 1, min(len(segments), l_idx + 3))
+            )[:240]
+            if before:
+                entry["context_before"] = before
+            if after:
+                entry["context_after"] = after
+            if h.get("boundary_flags"):
+                entry["boundary_flags"] = h["boundary_flags"]
         if h.get("_moment_type"):
             entry["moment_type"] = h["_moment_type"]
         if h.get("heat_score"):
@@ -703,6 +727,7 @@ def _rescue_missing_highlights(
     min_clip_s: float,
     max_clip_s: float,
     soft_max_s: float,
+    hard_max_s: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> List[Dict]:
     """Post-Stage-2 rescue pass when Stage 2 / focus filtering left fewer clips than requested."""
@@ -824,12 +849,26 @@ def _rescue_missing_highlights(
             min_clip_s=min_clip_s,
             max_clip_s=soft_max_s,
             soft_max_s=soft_max_s,
+            hard_max_s=hard_max_s,
         )
         if hl and (hl["end_time"] - hl["start_time"]) >= min_clip_s * 0.85:
             combined.append(hl)
     deduped = _drop_overlaps(combined)
     deduped.sort(key=lambda h: h["score"], reverse=True)
     return deduped[:target]
+
+
+def _quote_matches(quote: object, segment_texts: List[str]) -> bool:
+    """True when a model-returned verbatim quote actually appears in the chosen segments."""
+    q = " ".join(str(quote or "").split()).strip().lower()
+    if len(q) < 8:
+        return True  # too short to verify; do not reject on noise
+    hay = " ".join(" ".join(str(t or "").split()) for t in segment_texts).lower()
+    if q in hay:
+        return True
+    # Tolerate a quote that spans a segment join or drops trailing punctuation.
+    q_core = q.rstrip(".,;:!?")
+    return bool(q_core) and q_core in hay
 
 
 def _polish_clip_boundaries(
@@ -840,23 +879,34 @@ def _polish_clip_boundaries(
     min_clip_s: float,
     max_clip_s: float,
     soft_max_s: float,
+    hard_max_s: Optional[float] = None,
     llm_fn: LLMFn,
     cancel_event: Optional[threading.Event] = None,
+    _qa_retry: bool = False,
+    _flag_reasons: Optional[Dict[int, List[str]]] = None,
 ) -> List[Dict]:
-    """Stage 3 Finishing Editor pass: inspect 6 segs before + 10 segs after each clip to nail exact bounds."""
+    """Stage 3 Finishing Editor: ~20s before + ~30s after each clip, completeness first.
+
+    Bounds returned by the model are verified (verbatim opening/closing
+    quotes must match the chosen segments), passed through the deterministic
+    guard, then QA-checked with boundary_flags(). Clips still flagged get one
+    targeted re-polish naming the exact defect; anything still flagged after
+    that keeps its boundary_warning instead of silently passing.
+    """
     if not highlights or not segments:
         return highlights
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("CANCELLED_BY_USER")
 
     n = len(segments)
+    hard_max = max(soft_max_s, float(hard_max_s)) if hard_max_s else soft_max_s
     blocks: List[str] = []
     indexed_bounds: List[Tuple[int, int]] = []
+    ctx_bounds: List[Tuple[int, int]] = []
     for cid, h in enumerate(highlights):
         orig_first = h.get("_first_idx")
         orig_last = h.get("_last_idx")
         if orig_first is None or orig_last is None:
-            # Recover approximate segment indices from start_time/end_time if missing
             s_t = float(h["start_time"])
             e_t = float(h["end_time"])
             orig_first = min(range(n), key=lambda i: abs(float(segments[i]["start"]) - s_t))
@@ -865,11 +915,30 @@ def _polish_clip_boundaries(
         orig_last = max(orig_first, min(n - 1, int(orig_last)))
         indexed_bounds.append((orig_first, orig_last))
 
-        ctx_lo = max(0, orig_first - 6)
-        ctx_hi = min(n - 1, orig_last + 10)
+        # Time-based context (segment counts vary 3x between ID podcasts and
+        # slow English talks): ~20s before, ~30s after, with sane seg caps.
+        ctx_lo = orig_first
+        while ctx_lo > 0 and orig_first - ctx_lo < 24 and (
+            float(segments[orig_first]["start"]) - float(segments[ctx_lo - 1]["start"]) <= 20.0
+            or orig_first - ctx_lo < 6
+        ):
+            ctx_lo -= 1
+        ctx_hi = orig_last
+        while ctx_hi + 1 < n and ctx_hi - orig_last < 36 and (
+            float(segments[ctx_hi + 1]["end"]) - float(segments[orig_last]["end"]) <= 30.0
+            or ctx_hi - orig_last < 10
+        ):
+            ctx_hi += 1
+        ctx_bounds.append((ctx_lo, ctx_hi))
+
         lines: List[str] = [
             f"=== CLIP id={cid} (current first={orig_first}, last={orig_last}, dur={h['end_time'] - h['start_time']:.1f}s) ==="
         ]
+        reasons = (_flag_reasons or {}).get(cid) or h.get("boundary_flags") or []
+        if reasons:
+            lines.append(
+                "QA FLAGS on current bounds (fix these): " + ", ".join(str(r) for r in reasons)
+            )
         if ctx_lo < orig_first:
             lines.append("[BEFORE]")
             for i in range(ctx_lo, orig_first):
@@ -883,12 +952,19 @@ def _polish_clip_boundaries(
                 lines.append(f"{i} [{_format_ts(segments[i]['start'])}] {segments[i]['text']}")
         blocks.append("\n".join(lines))
 
+    qa_note = (
+        "\nThis is a QA re-polish: clips below carry QA FLAGS naming the exact boundary defect. "
+        "Fix every flagged defect by extending into [BEFORE]/[AFTER] as needed; returning the same bounds for a flagged clip is not acceptable.\n"
+        if _qa_retry
+        else ""
+    )
     prompt = BOUNDARY_POLISH_PROMPT.format(
         num_clips=len(highlights),
         low=min_clip_s,
         high=max_clip_s,
         min_s=min_clip_s,
-        soft_high=soft_max_s,
+        soft_high=hard_max,
+        qa_note=qa_note,
         blocks="\n\n".join(blocks),
     )
     try:
@@ -916,18 +992,28 @@ def _polish_clip_boundaries(
             nl = int(item["last"])
         except (KeyError, TypeError, ValueError):
             continue
-        if 0 <= cid < len(highlights):
-            orig_f, orig_l = indexed_bounds[cid]
-            nf = max(max(0, orig_f - 6), min(min(n - 1, orig_l), nf))
-            nl = max(nf, min(min(n - 1, orig_l + 10), nl))
-            updates[cid] = (nf, nl)
-
-    if not updates:
-        return highlights
+        if not (0 <= cid < len(highlights)):
+            continue
+        orig_f, orig_l = indexed_bounds[cid]
+        ctx_lo, ctx_hi = ctx_bounds[cid]
+        nf = max(ctx_lo, min(orig_l, nf))
+        nl = max(nf, min(ctx_hi, nl))
+        # Verbatim quote verification: reject bounds whose claimed opening/
+        # closing words are not in the chosen segments (hallucinated bounds).
+        opening_texts = [str(segments[i]["text"]) for i in range(nf, min(nl + 1, nf + 2))]
+        closing_texts = [str(segments[i]["text"]) for i in range(max(nf, nl - 1), nl + 1)]
+        if not _quote_matches(item.get("opening_quote"), opening_texts):
+            print(f"[highlights/stage3] clip {cid} rejected: opening quote mismatch", flush=True)
+            continue
+        if not _quote_matches(item.get("closing_quote"), closing_texts):
+            print(f"[highlights/stage3] clip {cid} rejected: closing quote mismatch", flush=True)
+            continue
+        updates[cid] = (nf, nl)
 
     polished_out = [dict(h) for h in highlights]
     for cid, (nf, nl) in updates.items():
-        # Run linguistic safety net so Stage 3 never introduces a hanging ending or exceeds soft_max_s
+        # Deterministic safety net so Stage 3 never introduces a hanging
+        # ending; completeness may pass soft_max_s up to hard_max.
         rf, rl = refine_clip_segment_bounds(
             segments,
             nf,
@@ -935,6 +1021,7 @@ def _polish_clip_boundaries(
             min_s=min_clip_s,
             target_max_s=max_clip_s,
             soft_max_s=soft_max_s,
+            hard_max_s=hard_max,
             window_start=0,
             window_stop=n,
         )
@@ -946,14 +1033,13 @@ def _polish_clip_boundaries(
             new_end = min(new_end, float(segments[rl + 1]["start"]))
         if duration:
             new_end = min(new_end, duration)
-        if new_end - new_start < min_clip_s * 0.75 or new_end - new_start > soft_max_s + 1.5:
+        if new_end - new_start < min_clip_s * 0.75 or new_end - new_start > hard_max + 1.5:
             continue
-        # Reject edit if it would overlap any other selected clip
         collides = any(
             oid != cid
             and min(new_end, float(polished_out[oid]["end_time"]))
             - max(new_start, float(polished_out[oid]["start_time"]))
-            > 0.0
+            > 0.75
             for oid in range(len(polished_out))
         )
         if collides:
@@ -962,12 +1048,53 @@ def _polish_clip_boundaries(
         polished_out[cid]["end_time"] = round(new_end, 2)
         polished_out[cid]["_first_idx"] = rf
         polished_out[cid]["_last_idx"] = rl
+        polished_out[cid]["_stage3_changed"] = (rf, rl) != indexed_bounds[cid]
         old_peak = float(polished_out[cid].get("peak_time") or new_start)
         if not (new_start <= old_peak <= new_end):
             polished_out[cid]["peak_time"] = round(
                 max(new_start, min(max(new_start, new_end - 5.0), new_start + (new_end - new_start) * 0.62)),
                 2,
             )
+
+    # QA gate: refresh flags on final bounds for every clip.
+    for cid, h in enumerate(polished_out):
+        f_idx, l_idx = h.get("_first_idx"), h.get("_last_idx")
+        if isinstance(f_idx, int) and isinstance(l_idx, int):
+            flags = boundary_flags(segments, f_idx, l_idx)
+            h["boundary_flags"] = flags
+            h["boundary_warning"] = bool(flags)
+            h["boundary_opening"] = str(segments[f_idx]["text"])[:160]
+            h["boundary_closing"] = str(segments[l_idx]["text"])[:160]
+
+    if not _qa_retry:
+        flagged = {
+            cid: list(h.get("boundary_flags") or [])
+            for cid, h in enumerate(polished_out)
+            if h.get("boundary_warning")
+        }
+        if flagged:
+            print(
+                f"[highlights/stage3] QA re-polish for {len(flagged)} flagged clip(s): {flagged}",
+                flush=True,
+            )
+            subset = [polished_out[cid] for cid in sorted(flagged)]
+            reasons = {new_id: flagged[old_id] for new_id, old_id in enumerate(sorted(flagged))}
+            retried = _polish_clip_boundaries(
+                subset,
+                segments,
+                duration=duration,
+                min_clip_s=min_clip_s,
+                max_clip_s=max_clip_s,
+                soft_max_s=soft_max_s,
+                hard_max_s=hard_max,
+                llm_fn=llm_fn,
+                cancel_event=cancel_event,
+                _qa_retry=True,
+                _flag_reasons=reasons,
+            )
+            for new_id, old_id in enumerate(sorted(flagged)):
+                if new_id < len(retried):
+                    polished_out[old_id] = retried[new_id]
     return polished_out
 
 
@@ -1089,6 +1216,7 @@ def get_highlights(
     zero_api: Optional[bool] = None,
     min_clip_s: Optional[float] = None,
     max_clip_s: Optional[float] = None,
+    hard_max_s: Optional[float] = None,
     polish_boundaries: bool = False,
     video_title: Optional[str] = None,
     video_channel: Optional[str] = None,
@@ -1127,6 +1255,15 @@ def get_highlights(
         eff_min_s = MIN_CLIP_SECONDS
         eff_max_s = MAX_CLIP_SECONDS
         eff_soft_max_s = SOFT_MAX_CLIP_SECONDS
+    # Completeness hard cap: payoff extensions may pass soft max up to here.
+    # Auto mode defaults to 90s; explicit custom bounds respect soft max
+    # unless the caller passes hard_max_s (pipeline does for auto mode).
+    if hard_max_s is not None:
+        eff_hard_max_s = max(eff_soft_max_s, float(hard_max_s))
+    elif explicit_bounds:
+        eff_hard_max_s = eff_soft_max_s
+    else:
+        eff_hard_max_s = 90.0
 
     # Use local Zero-API engine when explicitly requested, configured as LLM_PROVIDER=local, or when no API key is set
     use_zero_api = bool(zero_api) or (
@@ -1281,7 +1418,7 @@ def get_highlights(
             for h in (
                 _to_highlight(
                     c, segments, window, duration, heatmap=heatmap, content_type=content_type,
-                    min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s,
+                    min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s, hard_max_s=eff_hard_max_s,
                 )
                 for c in clips
             )
@@ -1292,7 +1429,7 @@ def get_highlights(
             for h in (
                 _to_highlight(
                     c, segments, window, duration, heatmap=heatmap, content_type=content_type,
-                    allow_incomplete=True, min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s,
+                    allow_incomplete=True, min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s, hard_max_s=eff_hard_max_s,
                 )
                 for c in clips
             )
@@ -1389,7 +1526,7 @@ def get_highlights(
                 for h in (
                     _to_highlight(
                         c, segments, window, duration, heatmap=heatmap, content_type=content_type,
-                        min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s,
+                        min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s, hard_max_s=eff_hard_max_s,
                     )
                     for c in extra_clips
                 )
@@ -1430,6 +1567,7 @@ def get_highlights(
             video_title=clean_vtitle,
             reaction_tags_by_seg=reaction_tags_by_seg or None,
             audio_surge_segs=audio_surge_segs or None,
+            segments=segments,
         )
 
     # Post-Stage-2 Focused Rescue Pass: if Stage 2 / focus filtering left too few clips (e.g. Gemini-A2 1 clip),
@@ -1448,6 +1586,7 @@ def get_highlights(
             min_clip_s=eff_min_s,
             max_clip_s=eff_max_s,
             soft_max_s=eff_soft_max_s,
+            hard_max_s=eff_hard_max_s,
             cancel_event=cancel_event,
         )
 
@@ -1461,7 +1600,8 @@ def get_highlights(
                 continue
             highlights.append(fb)
 
-    # Stage 3 Dedicated Boundary Polish: 1 compact finishing pass inspecting 6 segs before + 10 segs after each clip
+    # Stage 3 Dedicated Boundary Polish: completeness-first finishing pass
+    # (~20s before + ~30s after each clip) with QA re-polish for flagged clips.
     if polish_boundaries and highlights:
         highlights = _polish_clip_boundaries(
             highlights,
@@ -1470,6 +1610,7 @@ def get_highlights(
             min_clip_s=eff_min_s,
             max_clip_s=eff_max_s,
             soft_max_s=eff_soft_max_s,
+            hard_max_s=eff_hard_max_s,
             llm_fn=resolved_llm_fn,
             cancel_event=cancel_event,
         )
