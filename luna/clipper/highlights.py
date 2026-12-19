@@ -150,7 +150,7 @@ Your ONLY job is to extend or tighten `first` and `last` so EVERY clip opens wit
    - If `[CLIP]` begins mid-sentence, with an orphan tail, a backchannel ("Hmm.", "Iya.", "Yeah."), or misses the question/setup the opening answer refers to inside `[BEFORE]`, pull `first` earlier into `[BEFORE]` until a stranger understands what is being answered.
    - Conversely, if `[CLIP]` starts with dead throat-clearing or weak filler preamble ("jadi gini ya guys...", "oke lanjut...", "sebenarnya waktu itu kan...") right before the actual hook/conflict line inside `[CLIP]`, advance `first` forward so the clip opens straight on the sharp hook (keeping duration >= {min_s:.0f}s). Never remove a setup question or context the payoff depends on. Never pull in unrelated banter.
 2. ENDING (`last`): If `[CLIP]` ends mid-explanation, on an unanswered question, on a short setup ("Oke.", "Semenit.", "I'm not even joking."), on a backchannel ("Iya.", "Gitu.", "Yeah."), or right before `[AFTER]` delivers the payoff, example, numbers, conclusion, or punchline — including after a short listener reaction in between ("...gitu. Iya. Sedangkan...") — extend `last` into `[AFTER]` until the speaker genuinely lands the point. This applies even when the current ending is a grammatically clean sentence: clean is not complete.
-3. DURATION: Keep each clip between {low:.0f}s and {high:.0f}s, allowing up to {soft_high:.0f}s when strictly needed so the payoff/example/conclusion completes naturally. A 45-65s complete talk clip is preferred over a 25-35s truncated one. Do not make clips shorter than {min_s:.0f}s. Stop extending once the point has landed; do not absorb the next topic.
+3. DURATION: Keep each clip between {low:.0f}s and {high:.0f}s, allowing up to {soft_high:.0f}s when strictly needed so the payoff/example/conclusion completes naturally. A 45-65s complete talk clip is preferred over a 25-35s truncated one. Do not make clips shorter than {min_s:.0f}s. Stop extending once the point has landed; do not absorb the next topic. For stand-up/comedy, end DURING the audience laugh/applause after the punchline: extend `last` through the laugh reaction segment(s) in `[AFTER]`, never stop right at the punchline's last word and never continue into the next joke.
 4. Keep `first` and `last` strictly within the segment numbers shown for that clip. If the existing bounds are already complete, return the exact same `first` and `last`.
 5. For each clip also return `opening_quote` and `closing_quote`: the exact verbatim first and last spoken words of your chosen bounds, copied character-for-character from the transcript lines, plus `story_complete` (true only if a stranger gets the full setup-to-payoff arc) and a one-line `reason`.
 
@@ -907,10 +907,19 @@ def _polish_clip_boundaries(
         orig_first = h.get("_first_idx")
         orig_last = h.get("_last_idx")
         if orig_first is None or orig_last is None:
+            # Bounds can land mid-segment (word-level Stage 1/2 times). Map to
+            # the segment CONTAINING the time, not the nearest boundary, so a
+            # half-spoken final sentence is kept whole instead of dropped.
             s_t = float(h["start_time"])
             e_t = float(h["end_time"])
-            orig_first = min(range(n), key=lambda i: abs(float(segments[i]["start"]) - s_t))
-            orig_last = min(range(n), key=lambda i: abs(float(segments[i]["end"]) - e_t))
+            orig_first = next(
+                (i for i in range(n) if float(segments[i]["start"]) <= s_t < float(segments[i]["end"])),
+                min(range(n), key=lambda i: abs(float(segments[i]["start"]) - s_t)),
+            )
+            orig_last = next(
+                (i for i in range(n) if float(segments[i]["start"]) < e_t <= float(segments[i]["end"])),
+                min(range(n), key=lambda i: abs(float(segments[i]["end"]) - e_t)),
+            )
         orig_first = max(0, min(n - 1, int(orig_first)))
         orig_last = max(orig_first, min(n - 1, int(orig_last)))
         indexed_bounds.append((orig_first, orig_last))
@@ -967,20 +976,69 @@ def _polish_clip_boundaries(
         qa_note=qa_note,
         blocks="\n\n".join(blocks),
     )
-    try:
-        raw = llm_fn(prompt, cancel_event=cancel_event) if llm_fn is call_llm else llm_fn(prompt)
-        b0, b1 = raw.find("{"), raw.rfind("}")
-        if b0 < 0 or b1 < b0:
-            return highlights
-        payload = json.loads(raw[b0 : b1 + 1])
-        polished_items = payload.get("polished")
-        if not isinstance(polished_items, list):
-            return highlights
-    except Exception as exc:
-        if str(exc) == "CANCELLED_BY_USER":
-            raise
-        print(f"[highlights/stage3] boundary polish fallback to stage 2 ({exc})", flush=True)
-        return highlights
+    def _deterministic_fallback(reason: str) -> List[Dict]:
+        """Stage 3 unavailable: never pass raw bounds through silently.
+
+        Run the deterministic guard on every clip (segment-aligns bounds,
+        extends hanging endings), and mark boundary_fallback + warning so
+        the clip is visibly unverified in meta instead of looking clean.
+        """
+        print(f"[highlights/stage3] boundary polish fallback ({reason}); deterministic guard applied", flush=True)
+        out = [dict(h) for h in highlights]
+        for cid, h in enumerate(out):
+            of, ol = indexed_bounds[cid]
+            rf, rl = refine_clip_segment_bounds(
+                segments, of, ol,
+                min_s=min_clip_s, target_max_s=max_clip_s,
+                soft_max_s=soft_max_s, hard_max_s=hard_max,
+                window_start=0, window_stop=n,
+            )
+            new_start = max(0.0, float(segments[rf]["start"]) - LEAD_IN)
+            if rf > 0 and float(segments[rf - 1]["end"]) <= float(segments[rf]["start"]):
+                new_start = max(new_start, float(segments[rf - 1]["end"]))
+            new_end = float(segments[rl]["end"]) + TAIL_OUT
+            if rl + 1 < n and float(segments[rl + 1]["start"]) >= float(segments[rl]["end"]):
+                new_end = min(new_end, float(segments[rl + 1]["start"]))
+            if duration:
+                new_end = min(new_end, duration)
+            if min_clip_s * 0.75 <= new_end - new_start <= hard_max + 1.5:
+                h["start_time"] = round(new_start, 2)
+                h["end_time"] = round(new_end, 2)
+                h["_first_idx"], h["_last_idx"] = rf, rl
+            else:
+                h["_first_idx"], h["_last_idx"] = of, ol
+            flags = boundary_flags(segments, h["_first_idx"], h["_last_idx"])
+            h["boundary_flags"] = flags
+            h["boundary_warning"] = True
+            h["boundary_fallback"] = reason
+            h["boundary_opening"] = str(segments[h["_first_idx"]]["text"])[:160]
+            h["boundary_closing"] = str(segments[h["_last_idx"]]["text"])[:160]
+        return out
+
+    polished_items = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            attempt_prompt = prompt if attempt == 0 else (
+                prompt + "\n\nREMINDER: reply with ONLY the JSON object, no prose, no markdown fences."
+            )
+            raw = llm_fn(attempt_prompt, cancel_event=cancel_event) if llm_fn is call_llm else llm_fn(attempt_prompt)
+            b0, b1 = raw.find("{"), raw.rfind("}")
+            if b0 < 0 or b1 < b0:
+                raise ValueError("stage3 reply contained no JSON object")
+            payload = json.loads(raw[b0 : b1 + 1])
+            items = payload.get("polished")
+            if not isinstance(items, list):
+                raise ValueError("stage3 reply missing 'polished' list")
+            polished_items = items
+            break
+        except Exception as exc:
+            if str(exc) == "CANCELLED_BY_USER":
+                raise
+            last_exc = exc
+            print(f"[highlights/stage3] attempt {attempt + 1} failed ({exc})", flush=True)
+    if polished_items is None:
+        return _deterministic_fallback(f"stage3_llm_failed: {last_exc}")
 
     updates: Dict[int, Tuple[int, int]] = {}
     for item in polished_items:
@@ -1009,8 +1067,16 @@ def _polish_clip_boundaries(
             print(f"[highlights/stage3] clip {cid} rejected: closing quote mismatch", flush=True)
             continue
         updates[cid] = (nf, nl)
+        if _is_explicit_false(item.get("story_complete")):
+            highlights[cid]["_story_incomplete"] = True
 
     polished_out = [dict(h) for h in highlights]
+    # Clips missing from the reply or rejected on quote mismatch still get
+    # segment-aligned, guard-refined bounds — never raw Stage 2 times.
+    for cid in range(len(polished_out)):
+        if cid not in updates:
+            updates[cid] = indexed_bounds[cid]
+            polished_out[cid]["boundary_fallback"] = "stage3_missing_or_rejected"
     for cid, (nf, nl) in updates.items():
         # Deterministic safety net so Stage 3 never introduces a hanging
         # ending; completeness may pass soft_max_s up to hard_max.
@@ -1061,6 +1127,8 @@ def _polish_clip_boundaries(
         f_idx, l_idx = h.get("_first_idx"), h.get("_last_idx")
         if isinstance(f_idx, int) and isinstance(l_idx, int):
             flags = boundary_flags(segments, f_idx, l_idx)
+            if h.pop("_story_incomplete", False) and "story_incomplete" not in flags:
+                flags = flags + ["story_incomplete"]
             h["boundary_flags"] = flags
             h["boundary_warning"] = bool(flags)
             h["boundary_opening"] = str(segments[f_idx]["text"])[:160]
