@@ -21,6 +21,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .text_boundaries import (
+    boundary_flags,
     detect_content_type,
     ends_sentence,
     has_hanging_ending,
@@ -1162,6 +1163,8 @@ def score_segments_locally(
             "_has_scene_gap": (p_scene_gap[ref_end] - p_scene_gap[ref_start]) > 0,
             "_is_full": span >= min_req,
             "_tokens": tok_union,
+            "_first_idx": ref_start,
+            "_last_idx": ref_end,
         })
         return span
 
@@ -1222,6 +1225,7 @@ def score_segments_locally(
             min_s=min_req,
             target_max_s=eff_max_s,
             soft_max_s=soft_max_s,
+            hard_max_s=90.0 if is_auto_wide else soft_max_s,
             window_start=win_lo,
             window_stop=win_hi,
             peak_idx=best_peak_si,
@@ -1336,6 +1340,7 @@ def score_segments_locally(
                 target_max_s=eff_max_s,
                 soft_max_s=soft_max_s,
                 peak_idx=pt_idx if s_idx <= pt_idx <= e_idx else None,
+                hard_max_s=90.0 if is_auto_wide else soft_max_s,
             )
             _append_candidate(ref_s, ref_e, forced_peak=pt)
 
@@ -1591,6 +1596,14 @@ def score_segments_locally(
             "clip_mode": "zero_api",
             "signal_tags": c.get("signal_tags") or ["Moment Peak"],
             "_rank_score": round(float(c["_raw_rank"]), 4),
+            "boundary_flags": boundary_flags(segments, c["_first_idx"], c["_last_idx"])
+            if isinstance(c.get("_first_idx"), int) and isinstance(c.get("_last_idx"), int)
+            else [],
+            "boundary_warning": bool(
+                boundary_flags(segments, c["_first_idx"], c["_last_idx"])
+            )
+            if isinstance(c.get("_first_idx"), int) and isinstance(c.get("_last_idx"), int)
+            else False,
         }
         for c in chosen[:num_clips]
     ]
@@ -1649,9 +1662,10 @@ def build_signal_anchor_candidates(
             target_max_s=eff_max,
             soft_max_s=soft_max,
             peak_idx=pk_i if s_idx <= pk_i <= e_idx else None,
+            hard_max_s=90.0,
         )
-        s_t = round(max(0.0, float(segments[rf]["start"]) - 0.15), 2)
-        e_t = round(min(duration or float(segments[rl]["end"]) + 0.35, float(segments[rl]["end"]) + 0.35), 2)
+        s_t = round(max(0.0, float(segments[rf]["start"]) - 0.25), 2)
+        e_t = round(min(duration or float(segments[rl]["end"]) + 0.50, float(segments[rl]["end"]) + 0.50), 2)
         if e_t - s_t < eff_min * 0.85:
             continue
         if _overlaps(s_t, e_t, existing_highlights) or _overlaps(s_t, e_t, added):
@@ -1680,5 +1694,7 @@ def build_signal_anchor_candidates(
             "_full_text": full_txt[:750],
             "_from_signal_anchor": True,
             "_moment_type": "climax",
+            "boundary_flags": boundary_flags(list(segments), rf, rl),
+            "boundary_warning": bool(boundary_flags(list(segments), rf, rl)),
         })
     return added

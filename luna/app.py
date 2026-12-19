@@ -157,7 +157,7 @@ def _startup_banner() -> str:
     people who typed localhost. Both work, so show both. CLI flags win over env vars,
     matching how uvicorn was invoked.
     """
-    port = (_cli_value("--port") or os.getenv("LUNA_PORT", "8000")).strip() or "8000"
+    port = (_cli_value("--port") or os.getenv("LUNA_PORT", "9000")).strip() or "9000"
     host = (_cli_value("--host") or os.getenv("LUNA_HOST", "127.0.0.1")).strip().lower() or "127.0.0.1"
     if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
         return f"Luna is running: http://127.0.0.1:{port}  or  http://localhost:{port}"
@@ -185,10 +185,28 @@ app = FastAPI(
 )
 
 
+def _lan_ip() -> str:
+    """Best-effort LAN IP of this machine (connect() on a UDP socket sends nothing)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except OSError:
+        return ""
+
+
 def allowed_hosts() -> List[str]:
     """Host headers Luna answers to. Anything else is rejected, which blocks DNS rebinding."""
     extra = [h.strip() for h in os.getenv("LUNA_ALLOWED_HOSTS", "").split(",") if h.strip()]
-    return ["localhost", "127.0.0.1", "[::1]", *extra]
+    hosts = ["localhost", "127.0.0.1", "[::1]", *extra]
+    # LAN mode (LUNA_HOST=0.0.0.0): also answer to this machine's LAN IP, so a
+    # phone on the same Wi-Fi is not rejected with "Invalid host header".
+    # The same list also gates cross-origin POSTs, so phone actions keep working.
+    if os.getenv("LUNA_HOST", "127.0.0.1").strip() == "0.0.0.0":
+        lan = _lan_ip()
+        if lan and lan not in hosts:
+            hosts.append(lan)
+    return hosts
 
 
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts())
@@ -406,6 +424,8 @@ def external_url_problem(url: str) -> Optional[str]:
     if not url or not isinstance(url, str) or not url.strip():
         return "Enter a video link first."
     url = url.strip()
+    if _is_uploaded_local_source(url):
+        return None
     try:
         parsed = urllib.parse.urlparse(url)
     except Exception:
@@ -418,7 +438,7 @@ def external_url_problem(url: str) -> Optional[str]:
     hostname_lower = hostname.lower().strip("[]")
     # yt-dlp would fetch any URL it is given, so only hand it the sites Luna supports.
     if detect_platform(url) == "unknown":
-        return "Only YouTube, TikTok and Instagram links are supported."
+        return "Only YouTube, TikTok, Instagram, Twitch, Dropbox, Google Drive links or an uploaded local file are supported."
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
@@ -620,11 +640,35 @@ _PLATFORM_DOMAINS = {
     "tiktok.com": "tiktok",
     "instagram.com": "instagram",
     "instagr.am": "instagram",
+    "twitch.tv": "twitch",
+    "dropbox.com": "dropbox",
+    "dropboxusercontent.com": "dropbox",
+    "drive.google.com": "gdrive",
 }
+
+
+def _is_uploaded_local_source(url: str) -> bool:
+    """True only for files Luna itself saved via /api/upload-source.
+
+    Arbitrary local paths stay rejected: Luna can be reachable on LAN, so a
+    request must not be able to point the clipper at any file on disk.
+    """
+    try:
+        candidate = os.path.abspath(str(url or "").strip())
+        cache_dir = os.path.abspath(os.path.join(OUTPUT_DIR, "_cache"))
+        return (
+            os.path.commonpath([cache_dir, candidate]) == cache_dir
+            and os.path.basename(candidate).startswith("source_local_")
+            and os.path.isfile(candidate)
+        )
+    except (ValueError, OSError):
+        return False
 
 
 def detect_platform(url: str) -> str:
     """Platform from the URL's host name, so "evil.example/?youtube.com" stays unknown."""
+    if _is_uploaded_local_source(url):
+        return "local"
     try:
         host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
     except ValueError:
@@ -670,11 +714,12 @@ def _enforce_youtube_short_policy(req: "ProcessRequest") -> "ProcessRequest":
 
 
 def _enforce_ai_clip_platform_policy(req: "ProcessRequest") -> None:
-    """Reject non-YouTube URLs when AI Clipper is requested."""
-    if req.action in ("type_yt_ai_clip", "ai_clip") and detect_platform(req.url) != "youtube":
+    """Reject non-supported URLs when AI Clipper is requested."""
+    plat = detect_platform(req.url)
+    if req.action in ("type_yt_ai_clip", "ai_clip") and plat not in ("youtube", "twitch", "dropbox", "gdrive", "local"):
         raise HTTPException(
             status_code=400,
-            detail="AI Clipper only supports YouTube URLs. Use Downloader in Studio for Instagram or TikTok.",
+            detail="AI Clipper only supports YouTube, Twitch, Dropbox, Google Drive URLs or an uploaded local file. Use Downloader in Studio for Instagram or TikTok.",
         )
 
 
@@ -1291,6 +1336,7 @@ class ProcessRequest(BaseModel):
         "type_yt_ai_clip", "type_yt_video", "type_yt_short", "type_yt_mp3",
         "type_ig_reels", "ig_reels", "type_ig_mp3", "type_tt_video", "tt_video",
         "type_tt_mp3", "type_yt_clip", "ai_clip", "mp3", "manual_clip",
+        "type_twitch_video", "type_twitch_clip",
     ]
     num_clips: int = Field(5, ge=1, le=15)
     clip_duration_mode: Literal["auto", "custom"] = "auto"
@@ -1308,6 +1354,8 @@ class ProcessRequest(BaseModel):
     quality: str = "1080"
     fps: Optional[str] = "auto"
     clip_language: Optional[str] = None
+    source_start_time: Optional[str] = None
+    source_end_time: Optional[str] = None
     start_time: str = "00:00"
     end_time: str = "00:30"
     segments: Optional[List[Dict[str, str]]] = Field(default=None, max_length=20)
@@ -1359,6 +1407,32 @@ class ProcessRequest(BaseModel):
             return None
         cleaned = " ".join(str(value).split()).strip()
         return cleaned[:240] or None
+
+    @field_validator("source_start_time")
+    @classmethod
+    def _check_source_start_time(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if cleaned:
+            try:
+                parse_timestamp(cleaned)
+            except ValueError:
+                raise ValueError("Invalid source start time format; use HH:MM:SS or MM:SS")
+        return cleaned or None
+
+    @field_validator("source_end_time")
+    @classmethod
+    def _check_source_end_time(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if cleaned:
+            try:
+                parse_timestamp(cleaned)
+            except ValueError:
+                raise ValueError("Invalid source end time format; use HH:MM:SS or MM:SS")
+        return cleaned or None
 
     @model_validator(mode="after")
     def _normalize_face_detect(self) -> "ProcessRequest":
@@ -1882,6 +1956,7 @@ WORKSPACE_BUCKET_LABELS = {
     "audio_mp3": "Audio MP3",
     "ig_reels": "Instagram Reels",
     "tt_video": "TikTok Video",
+    "twitch_video": "Twitch VOD",
 }
 
 
@@ -1889,7 +1964,7 @@ def get_action_workspace_bucket(action: Optional[str], platform: Optional[str] =
     """Map a job action string to its strict workspace type bucket."""
     act = str(action or "").strip().lower()
     plat = str(platform or "").strip().lower()
-    if "ai_clip" in act:
+    if "ai_clip" in act or act == "type_twitch_clip":
         return "ai_clip"
     if "mp3" in act or act in ("audio_mp3", "youtube_audio") or "audio" in plat:
         return "audio_mp3"
@@ -1899,6 +1974,8 @@ def get_action_workspace_bucket(action: Optional[str], platform: Optional[str] =
         return "ig_reels"
     if "tt_video" in act or act == "tiktok_video" or "tiktok" in plat:
         return "tt_video"
+    if "twitch" in act or "twitch" in plat:
+        return "twitch_video"
     return "yt_video"
 
 
@@ -1925,7 +2002,45 @@ def get_project_workspace_bucket(proj: Optional[Dict[str, Any]]) -> str:
         return "ig_reels"
     if "tt_video" in act or "tiktok" in plat or "tiktok" in cat:
         return "tt_video"
+    if "twitch" in act or "twitch" in plat or "twitch" in cat:
+        return "twitch_video"
     return "yt_video"
+
+
+def unique_workspace_name(
+    action: str,
+    workspace_name: Optional[str],
+    workspace_mode: Optional[str] = None,
+    existing_projects: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Return a workspace name that does not collide with an existing project.
+
+    AI Clipper runs always create a new workspace; when the desired name is
+    taken, append " (1)", " (2)", ... instead of rejecting the job. Other
+    actions (which merge into same-type workspaces) and explicit "existing"
+    mode are left untouched.
+    """
+    ws_name = (workspace_name or "Workspace 01").strip()
+    mode = str(workspace_mode or "").strip().lower()
+    if mode == "existing" or get_action_workspace_bucket(action) != "ai_clip":
+        return ws_name
+    projects = existing_projects if existing_projects is not None else list_vault_projects()
+    taken = {
+        (p.get("workspace_name") or "").strip().lower()
+        for p in projects
+        if isinstance(p, dict) and not p.get("virtual")
+    }
+    if ws_name.lower() not in taken:
+        return ws_name
+    m = re.match(r"^(.*) \((\d+)\)$", ws_name)
+    base, n = (m.group(1), int(m.group(2))) if m else (ws_name, 0)
+    while True:
+        n += 1
+        # Keep the full title and just append the suffix; the folder name is
+        # truncated separately by get_workspace_folder, so no cap is needed here.
+        candidate = f"{base} ({n})"
+        if candidate.lower() not in taken:
+            return candidate
 
 
 def validate_workspace_assignment(
@@ -2011,8 +2126,11 @@ def _save_project_to_vault(
     try:
         ws_name = (workspace_name or "Workspace 01").strip()
 
-        # Check existing projects and enforce strict type isolation & AI Clipper new-only rule
+        # Check existing projects and enforce strict type isolation & AI Clipper new-only rule.
+        # For AI Clipper, a taken name is auto-suffixed (" (1)", " (2)", ...)
+        # instead of failing the save.
         all_existing_projects = list_vault_projects()
+        ws_name = unique_workspace_name(action, ws_name, None, all_existing_projects)
         matched_proj = validate_workspace_assignment(
             action=action,
             workspace_name=ws_name,
@@ -2085,6 +2203,8 @@ def _save_project_to_vault(
                     "score", "caption", "start_time", "end_time", "quality",
                     "aspect_ratio", "thumbnail", "burned_captions", "hook_5s", "cue_spans",
                     "clip_mode", "signal_tags",
+                    "boundary_warning", "boundary_flags", "boundary_opening", "boundary_closing",
+                    "boundary_fallback",
                 ]:
                     if is_zero_api_item and extra_k in ("score", "caption"):
                         continue
@@ -2311,9 +2431,10 @@ def _worker_process(job_id: str, req: ProcessRequest):
     url = req.url.strip()
     platform = detect_platform(url)
     action = req.action
-    ws_name = req.workspace_name or "Workspace 01"
-    if ws_name == ".." or "/" in ws_name or "\\" in ws_name:
-        ws_name = "Workspace 01"
+    # Sanitize instead of falling back: a title like "SUB/GIFT" contains "/",
+    # and the old fallback collapsed every such title to "Workspace 01",
+    # which then collided with an earlier run and failed the vault save.
+    ws_name = sanitize_name(req.workspace_name) or "Workspace 01"
 
     # A full video that changes aspect ratio definitely needs FFmpeg re-encoding;
     # park the download counter at 70 so the bar does not sit at 100 while ffmpeg works.
@@ -2321,6 +2442,7 @@ def _worker_process(job_id: str, req: ProcessRequest):
     is_audio_mp3 = action in ("type_yt_mp3", "type_ig_mp3", "type_tt_mp3", "mp3")
     is_video_dl = action in (
         "type_yt_video", "type_yt_short",
+        "type_twitch_video", "type_twitch_clip",
         "type_ig_reels", "ig_reels",
         "type_tt_video", "tt_video",
     )
@@ -2333,6 +2455,68 @@ def _worker_process(job_id: str, req: ProcessRequest):
     jobs[job_id]["download_speed"] = ""
     jobs[job_id]["download_eta"] = ""
     jobs[job_id]["download_frags"] = ""
+
+    def on_status(stage: str):
+        """Stage callback for branches without their own (e.g. Twitch).
+
+        The YouTube AI-clip branch defines a richer version below that
+        shadows this one. Without this default, the Twitch branch crashed
+        with UnboundLocalError because on_status was only ever defined
+        inside that YouTube branch.
+        """
+        if _cancelled():
+            raise RuntimeError("CANCELLED_BY_USER")
+        if stage == "workflow_partial":
+            jobs[job_id]["use_partial_flow"] = True
+            return
+        if stage == "workflow_full":
+            jobs[job_id]["use_partial_flow"] = False
+            return
+        jobs[job_id]["stage"] = stage
+        jobs[job_id]["updated_at"] = time.time()
+        jobs[job_id]["logs"].append(f"Stage: {stage}")
+        if stage in ("downloading", "queued"):
+            _set_progress(20.0)
+            jobs[job_id]["stage_detail"] = "Downloading source video..."
+        elif stage.startswith("transcribing"):
+            _set_progress(40.0)
+            jobs[job_id]["stage_detail"] = "Transcribing audio..."
+        elif stage in ("extracting_audio", "uploading", "checking_transcript"):
+            _set_progress(35.0)
+            jobs[job_id]["stage_detail"] = "Extracting and transcribing audio..."
+        elif stage in ("ranking_highlights", "detecting_highlights"):
+            _set_progress(65.0)
+            jobs[job_id]["stage_detail"] = "Analyzing highlights..."
+        elif stage.startswith("fetching_sections_"):
+            parts = stage.split("_")
+            if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+                done_s, tot_s = int(parts[2]), int(parts[3])
+                _set_progress(round(66.0 + (done_s / max(tot_s, 1)) * 6.0, 1))
+                jobs[job_id]["step_progress"] = round((done_s / max(tot_s, 1)) * 100.0, 1)
+                jobs[job_id]["stage_detail"] = f"Downloading section {done_s}/{tot_s}..."
+            jobs[job_id]["stage"] = "fetching_sections"
+        elif stage == "fetching_sections":
+            _set_progress(66.0)
+            jobs[job_id]["stage_detail"] = "Preparing clip section downloads..."
+        elif stage.startswith("rendering_"):
+            parts = stage.split("_")
+            if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                done_c, tot_c = int(parts[1]), int(parts[2])
+                _set_progress(round(72.0 + (done_c / max(tot_c, 1)) * 23.0, 1))
+                jobs[job_id]["step_progress"] = round((done_c / max(tot_c, 1)) * 100.0, 1)
+                jobs[job_id]["stage_detail"] = f"Rendered {done_c}/{tot_c} clips..."
+            jobs[job_id]["stage"] = "rendering"
+        elif stage in ("clipping", "rendering"):
+            _set_progress(72.0)
+            jobs[job_id]["stage_detail"] = "Rendering clips..."
+        elif stage == "saving":
+            _set_progress(96.0)
+            jobs[job_id]["step_progress"] = 100.0
+            jobs[job_id]["stage_detail"] = "Saving to Workspace..."
+        elif stage == "done":
+            _set_progress(100.0)
+            jobs[job_id]["step_progress"] = 100.0
+            jobs[job_id]["stage_detail"] = "Complete"
 
     try:
         jobs[job_id]["status"] = "processing"
@@ -2518,6 +2702,8 @@ def _worker_process(job_id: str, req: ProcessRequest):
                 clip_duration_mode=req.clip_duration_mode,
                 min_clip_sec=req.min_clip_sec,
                 max_clip_sec=req.max_clip_sec,
+                source_start_time=req.source_start_time,
+                source_end_time=req.source_end_time,
             )
 
             if jobs.get(job_id, {}).get("cancelled"):
@@ -2557,6 +2743,9 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     if is_zero_api_clip:
                         rec["clip_mode"] = "zero_api"
                         rec["signal_tags"] = list(s.get("signal_tags") or [])
+                    for bk in ("boundary_warning", "boundary_flags", "boundary_fallback"):
+                        if s.get(bk) not in (None, "", []):
+                            rec[bk] = s.get(bk)
                     cleaned_shorts.append(rec)
 
             jobs[job_id]["results"] = cleaned_shorts
@@ -2612,6 +2801,11 @@ def _worker_process(job_id: str, req: ProcessRequest):
                             "burned_captions": bool(req.burn_captions),
                             "hook_5s": bool(s.get("hook_5s")),
                             "cue_spans": s.get("cue_spans"),
+                            "boundary_warning": s.get("boundary_warning"),
+                            "boundary_flags": s.get("boundary_flags"),
+                            "boundary_opening": s.get("boundary_opening"),
+                            "boundary_closing": s.get("boundary_closing"),
+                            "boundary_fallback": s.get("boundary_fallback"),
                         }
                         if is_zero_api_clip:
                             proj_item["clip_mode"] = "zero_api"
@@ -3052,6 +3246,78 @@ def _worker_process(job_id: str, req: ProcessRequest):
                 jobs[job_id]["stage"] = "done"
                 jobs[job_id]["progress"] = 100.0
 
+        elif action in ("type_twitch_video", "type_twitch_clip"):
+            # Twitch VOD: download + optional AI clip using yt-dlp --download-sections
+            if jobs.get(job_id, {}).get("cancelled"):
+                return
+            jobs[job_id]["stage"] = "downloading"
+            jobs[job_id]["logs"].append("Downloading Twitch VOD...")
+
+            # Source range is passed via source_start_time/source_end_time below;
+            # pipeline forwards it to yt-dlp download_ranges.
+            result = generate_shorts(
+                youtube_url=url,
+                num_clips=req.num_clips if action == "type_twitch_clip" else 0,
+                aspect_ratio=req.aspect_ratio,
+                download_format=req.quality,
+                language=None,
+                clip_language=req.clip_language or clip_language(),
+                use_face_detect=req.use_face_detect,
+                on_status=on_status,
+                out_dir=job_output_dir,
+                progress_hook=progress_hook,
+                cancel_event=cancel_event,
+                fast_mode=req.fast_mode,
+                zero_api=True if (req.zero_api or llm_provider() == "local") else None,
+                focus_prompt=req.focus_prompt,
+                compile_mode=req.compile_mode,
+                hook_5s=False,
+                framing_mode=req.framing_mode,
+                burn_captions=req.burn_captions,
+                clip_duration_mode=req.clip_duration_mode,
+                min_clip_sec=req.min_clip_sec,
+                max_clip_sec=req.max_clip_sec,
+                source_start_time=req.source_start_time,
+                source_end_time=req.source_end_time,
+            )
+
+            if jobs.get(job_id, {}).get("cancelled"):
+                return
+            jobs[job_id]["results"] = result.get("shorts", [])
+            jobs[job_id]["stage"] = "saving"
+            jobs[job_id]["progress"] = 95.0
+
+            # Save to Media Vault
+            try:
+                saved_proj = _save_project_to_vault(
+                    workspace_name=ws_name,
+                    action=action,
+                    platform="twitch",
+                    source_title=result.get("title") or "Twitch VOD",
+                    source_url=url,
+                    channel=result.get("channel"),
+                    aspect_ratio=req.aspect_ratio,
+                    files_to_save=[{
+                        "file_path": s.get("clip_url", ""),
+                        "title": s.get("title", "Clip"),
+                        "type": "video",
+                        "start_time": s.get("start_time"),
+                        "end_time": s.get("end_time"),
+                        "aspect_ratio": req.aspect_ratio,
+                    } for s in result.get("shorts", [])],
+                )
+                if saved_proj:
+                    jobs[job_id]["project_id"] = saved_proj.get("project_id")
+                    jobs[job_id]["workspace_name"] = saved_proj.get("workspace_name")
+            except Exception as v_err:
+                print(f"[Vault Twitch Error] {v_err}", flush=True)
+                jobs[job_id]["logs"].append(f"Workspace warning: {v_err}")
+
+            if not _cancelled():
+                jobs[job_id]["status"] = "completed"
+                jobs[job_id]["stage"] = "done"
+                jobs[job_id]["progress"] = 100.0
+
         else:
             raise ValueError(f"Unknown action: {action}")
 
@@ -3127,6 +3393,46 @@ def _missing_ai_clip_api_keys() -> Optional[str]:
     return f"{joined} API keys are required for AI Short Clips."
 
 
+@app.post("/api/upload-source")
+async def api_upload_source(request: Request, filename: str = Query("upload.mp4")):
+    """Save a local video upload (raw body, no multipart dep) into source cache."""
+    import hashlib as _hashlib
+
+    raw_name = os.path.basename(filename or "upload.mp4")
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+        raise HTTPException(status_code=400, detail="Upload a video file (.mp4, .mov, .mkv, .webm, .m4v).")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_name).strip(" .") or f"upload{ext}"
+    cache_dir = os.path.join(OUTPUT_DIR, "_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp_path = os.path.join(cache_dir, f".upload_{uuid.uuid4().hex[:8]}.part")
+    digest = _hashlib.sha1()
+    size = 0
+    try:
+        with open(tmp_path, "wb") as fh:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        dest = os.path.join(cache_dir, f"source_local_{digest.hexdigest()[:12]}_{safe_name}")
+        if os.path.exists(dest) and os.path.getsize(dest) == size:
+            os.unlink(tmp_path)
+        else:
+            os.replace(tmp_path, dest)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    print(f"[upload/local] {raw_name} ({size} bytes) -> {dest}", flush=True)
+    return {"status": "uploaded", "path": dest, "filename": raw_name, "size": size}
+
+
 @app.post("/api/process")
 async def api_process(req: ProcessRequest, background_tasks: BackgroundTasks):
     problem = external_url_problem(req.url)
@@ -3195,7 +3501,14 @@ async def api_process(req: ProcessRequest, background_tasks: BackgroundTasks):
         if req.workspace_mode == "existing":
             raise HTTPException(status_code=400, detail="Select an existing workspace to continue.")
         resolved_ws_name = f"Workspace {get_next_workspace_index():02d}"
-        req = req.model_copy(update={"workspace_name": resolved_ws_name})
+    # Validate the name that will actually be used: _worker_process sanitizes
+    # titles ("SUB/GIFT" -> "SUBGIFT"), so checking the raw title would miss
+    # the duplicate that fails the vault save later.
+    resolved_ws_name = sanitize_name(resolved_ws_name) or "Workspace 01"
+    # AI Clipper always creates a new workspace; when the name is taken,
+    # auto-suffix " (1)", " (2)", ... instead of rejecting the job.
+    resolved_ws_name = unique_workspace_name(req.action, resolved_ws_name, req.workspace_mode)
+    req = req.model_copy(update={"workspace_name": resolved_ws_name})
 
     try:
         validate_workspace_assignment(

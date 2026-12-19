@@ -323,6 +323,10 @@
                 <img src="/assets/youtube-logo.svg?v=3" alt="YouTube" class="w-3.5 h-3.5 object-contain flex-shrink-0" />
                 <span class="platform-item-title truncate">YouTube</span>
               </div>
+              <div onclick="selectPlatformFromMenu('twitch')" class="platform-menu-item" data-plat="twitch">
+                <svg viewBox="0 0 24 24" class="w-3.5 h-3.5 fill-purple-400 flex-shrink-0"><path d="M11.571 4.714h1.715v5.143h-1.715zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714z"/></svg>
+                <span class="platform-item-title truncate">Twitch</span>
+              </div>
               <div onclick="selectPlatformFromMenu('instagram')" class="platform-menu-item" data-plat="instagram">
                 <img src="/assets/instagram-logo.svg?v=3" alt="Instagram" class="w-3.5 h-3.5 object-contain flex-shrink-0" />
                 <span class="platform-item-title truncate">Reels</span>
@@ -387,6 +391,21 @@
 
             <!-- 1. AI Clipper Options -->
             <div id="drawer-ai-clip" class="hidden flex items-center gap-1.5 flex-wrap">
+
+              <!-- Twitch Source Range (Hidden by default, shown when platform is Twitch) -->
+              <div id="twitchSourceRangeUI" class="hidden flex items-center gap-1.5 flex-shrink-0">
+                <span class="text-zinc-400 text-[10px] select-none">Source Range:</span>
+                <div class="pill-control !py-0 !px-2" onclick="this.querySelector('input')?.focus()">
+                  <span class="text-zinc-400 text-[11px] select-none">Start:</span>
+                  <input type="text" maxlength="8" id="twitchSourceStartAI" value="00:00:00"
+                    class="bg-transparent text-white text-xs font-mono text-center focus:outline-none w-[72px] selection:bg-white/20" />
+                </div>
+                <div class="pill-control !py-0 !px-2" onclick="this.querySelector('input')?.focus()">
+                  <span class="text-zinc-400 text-[11px] select-none">End:</span>
+                  <input type="text" maxlength="8" id="twitchSourceEndAI" value=""
+                    class="bg-transparent text-white text-xs font-mono text-center focus:outline-none w-[72px] selection:bg-white/20" placeholder="(full)" />
+                </div>
+              </div>
 
               <!-- Aspect Ratio Pill -->
               <div class="relative flex-shrink-0">
@@ -611,6 +630,25 @@
               </button>
             </div>
 
+            <!-- 4. Twitch VOD Range Options (Simple start/end for source material range) -->
+            <div id="drawer-twitch-range" class="hidden flex flex-wrap items-center gap-1.5 flex-shrink-0">
+              <!-- Source Start Pill -->
+              <div class="pill-control !py-0 !px-2.5 flex items-center gap-1 cursor-text flex-shrink-0" onclick="this.querySelector('input')?.focus()">
+                <span class="text-zinc-400 text-[11px] select-none pointer-events-none">Start:</span>
+                <input type="text" maxlength="8" id="twitchSourceStart" value="00:00:00"
+                  class="trim-input-field bg-transparent text-white text-xs font-mono text-center focus:outline-none w-[76px] selection:bg-white/20"
+                  placeholder="00:00:00" />
+              </div>
+
+              <!-- Source End Pill -->
+              <div class="pill-control !py-0 !px-2.5 flex items-center gap-1 cursor-text flex-shrink-0" onclick="this.querySelector('input')?.focus()">
+                <span class="text-zinc-400 text-[11px] select-none pointer-events-none">End:</span>
+                <input type="text" maxlength="8" id="twitchSourceEnd" value=""
+                  class="trim-input-field bg-transparent text-white text-xs font-mono text-center focus:outline-none w-[76px] selection:bg-white/20"
+                  placeholder="(full)" />
+              </div>
+            </div>
+
           </div>
 
           <!-- Right: Action CTA Button (No logo, simple Generate or Download) -->
@@ -805,6 +843,11 @@
               class="vault-u-tab" data-filter="tiktok" id="btn-vault-plat-tiktok">
               <span>TikTok</span>
               <span class="vault-u-count" id="vaultCountTiktok">0</span>
+            </button>
+            <button type="button" role="tab" aria-selected="false" onclick="setVaultFilter('twitch', this)"
+              class="vault-u-tab" data-filter="twitch" id="btn-vault-plat-twitch">
+              <span>Twitch</span>
+              <span class="vault-u-count" id="vaultCountTwitch">0</span>
             </button>
           </div>
 
@@ -1576,7 +1619,8 @@
         <div class="pl-4 text-zinc-300">├── 02-YouTube-Full\ <span class="text-zinc-500">// Full YouTube videos, Trimmer batches &amp; Studio *_edited.mp4</span></div>
         <div class="pl-4 text-zinc-300">├── 03-Instagram-Reels\ <span class="text-zinc-500">// Instagram Reels videos</span></div>
         <div class="pl-4 text-zinc-300">├── 04-TikTok-Clean\ <span class="text-zinc-500">// TikTok videos without a watermark</span></div>
-        <div class="pl-4 text-zinc-300">└── 05-Audio-MP3\ <span class="text-zinc-500">// 320 kbps Audio MP3 workspaces</span></div>
+        <div class="pl-4 text-zinc-300">├── 05-Audio-MP3\ <span class="text-zinc-500">// 320 kbps Audio MP3 workspaces</span></div>
+        <div class="pl-4 text-zinc-300">└── 06-Twitch-Full\ <span class="text-zinc-500">// Full Twitch VODs &amp; clips</span></div>
       </div>
 
       <!-- Vault Management Features (Cardless Docs Layout) -->
@@ -1584,14 +1628,14 @@
         <div class="py-3.5 grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-2 sm:gap-6 text-xs">
           <span class="font-semibold text-white">Strict Workspace Isolation</span>
           <p class="text-zinc-400 leading-relaxed">
-            Every workspace carries a clear type label (<code class="font-mono text-zinc-300">YouTube</code>, <code class="font-mono text-zinc-300">Instagram Reels</code>, <code class="font-mono text-zinc-300">TikTok</code>, <code class="font-mono text-zinc-300">Video Trimmer</code>, <code class="font-mono text-zinc-300">Audio MP3</code>, or <code class="font-mono text-zinc-300">AI Clipper</code>). When downloading into an existing workspace, <strong>Use Existing</strong> shows only matching types and blocks cross-type merges so video, trimmer, and MP3 libraries stay clean. <strong>AI Short Clips</strong> always creates a new workspace.
+            Every workspace carries a clear type label (<code class="font-mono text-zinc-300">YouTube</code>, <code class="font-mono text-zinc-300">Instagram Reels</code>, <code class="font-mono text-zinc-300">TikTok</code>, <code class="font-mono text-zinc-300">Twitch VOD</code>, <code class="font-mono text-zinc-300">Video Trimmer</code>, <code class="font-mono text-zinc-300">Audio MP3</code>, or <code class="font-mono text-zinc-300">AI Clipper</code>).  When downloading into an existing workspace, <strong>Use Existing</strong> shows only matching types and blocks cross-type merges so video, trimmer, and MP3 libraries stay clean. <strong>AI Short Clips</strong> always creates a new workspace.
           </p>
         </div>
 
         <div class="py-3.5 grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-2 sm:gap-6 text-xs">
           <span class="font-semibold text-white">Open in Luna Studio</span>
           <p class="text-zinc-400 leading-relaxed">
-            Launch <strong>Full Video Studio</strong> directly from YouTube Full Video, Instagram Reels, or TikTok MP4 workspaces, or <strong>AI Clipper Studio</strong> from AI Short Clips. Clicking <strong>Export</strong> saves a new <code class="font-mono text-zinc-300">*_edited.mp4</code> right inside the same workspace while leaving your original source file untouched.
+            Launch <strong>Full Video Studio</strong> directly from YouTube Full Video, Instagram Reels, TikTok MP4, or Twitch VOD workspaces, or <strong>AI Clipper Studio</strong> from AI Short Clips. Clicking <strong>Export</strong> saves a new <code class="font-mono text-zinc-300">*_edited.mp4</code> right inside the same workspace while leaving your original source file untouched.
           </p>
         </div>
 
@@ -1712,7 +1756,7 @@
             </svg>
           </div>
           <p class="text-xs text-zinc-400 mt-2 hidden leading-relaxed">
-            Luna enforces strict workspace type isolation so Full Video, Video Trimmer, Audio MP3, Instagram Reels, TikTok, and AI Clipper libraries stay cleanly separated and open in the right Studio mode. AI Short Clips always requires a new workspace name so each clipping run keeps its own Clipper Canvas, source metadata, and transcripts.
+            Luna enforces strict workspace type isolation so Full Video, Video Trimmer, Audio MP3, Instagram Reels, TikTok, Twitch, and AI Clipper libraries stay cleanly separated and open in the right Studio mode. AI Short Clips always requires a new workspace name so each clipping run keeps its own Clipper Canvas, source metadata, and transcripts.
           </p>
         </div>
 

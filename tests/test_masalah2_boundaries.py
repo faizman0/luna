@@ -104,9 +104,12 @@ class TestMasalah2Boundaries(unittest.TestCase):
         # Starting on orphan "harusnya." and ending on question "sekarang?" must drop orphan and include answer
         f_qa, l_qa = refine_clip_segment_bounds(segments, 1, 3, min_s=15.0)
         self.assertEqual(f_qa, 2)
-        self.assertEqual(l_qa, 4)
+        # Boundary v2: the answer is followed by a "Karena..." continuation,
+        # so the guard keeps extending until that thought lands too instead
+        # of stopping at the first clean sentence (segment 4).
+        self.assertEqual(l_qa, 6)
         self.assertEqual(segments[f_qa]["text"], "Lu juga bukan pecundang dalam hidup ini.")
-        self.assertEqual(segments[l_qa]["text"], "Jawabannya jelas harus mulai dari kebiasaan kecil.")
+        self.assertEqual(segments[l_qa]["text"], "semua butuh disiplin konsisten tiap hari.")
 
         # Ending on hanging connector "Karena gini, ini" must extend into the closing sentence
         f_hang, l_hang = refine_clip_segment_bounds(segments, 2, 5, min_s=15.0)
