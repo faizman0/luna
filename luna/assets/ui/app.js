@@ -1407,7 +1407,7 @@ function isYoutubeShortUrl(url) {
   }
 }
 
-const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com', 'twitch.tv'];
+const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com', 'twitch.tv', 'dropbox.com', 'dropboxusercontent.com', 'drive.google.com'];
 const QUALITY_LABELS = { '1080': '1080p FHD', '720': '720p HD' };
 
 function isSupportedMediaHost(hostname) {
@@ -1452,6 +1452,18 @@ function extractVideoInfoInstant(url) {
       thumbnail: null,
       title: 'Loading Reels title...'
     };
+  }
+  if (isUploadedLocalSource(url)) {
+    const name = String(url).split('/').pop().replace(/^source_local_[0-9a-f]{12}_/, '');
+    return { platform: 'Local file', thumbnail: null, title: name };
+  }
+  if (host === 'drive.google.com') {
+    return { platform: 'Google Drive', thumbnail: null, title: 'Google Drive video' };
+  }
+  if (host === 'dropbox.com' || host.endsWith('.dropbox.com') || host.endsWith('.dropboxusercontent.com')) {
+    let name = 'Dropbox video';
+    try { name = decodeURIComponent(new URL(url).pathname.split('/').pop() || name); } catch (_) {}
+    return { platform: 'Dropbox', thumbnail: null, title: name };
   }
   return null;
 }
@@ -1523,6 +1535,48 @@ function fastPreview(url) {
       .catch(() => {});
   }
 }
+
+// Local file upload: button + hidden picker injected beside the URL input.
+(function initLocalUpload() {
+  if (!mainUrlInput || document.getElementById('localUploadBtn')) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.id = 'localUploadBtn';
+  btn.textContent = 'Upload';
+  btn.title = 'Upload a local video file as clip source';
+  btn.className = 'flex-shrink-0 h-7 sm:h-[30px] px-2.5 sm:px-3 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.14] text-[11px] sm:text-[12px] font-sans font-medium text-white cursor-pointer transition-colors duration-150';
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'video/mp4,video/quicktime,video/x-matroska,video/webm,.m4v';
+  picker.className = 'hidden';
+  picker.id = 'localUploadPicker';
+  mainUrlInput.insertAdjacentElement('afterend', btn);
+  btn.insertAdjacentElement('afterend', picker);
+  btn.addEventListener('click', () => picker.click());
+  picker.addEventListener('change', async () => {
+    const f = picker.files && picker.files[0];
+    if (!f) return;
+    btn.disabled = true;
+    btn.textContent = 'Uploading…';
+    try {
+      const res = await fetch('/api/upload-source?filename=' + encodeURIComponent(f.name), {
+        method: 'POST', body: f, headers: { 'Content-Type': f.type || 'application/octet-stream' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      mainUrlInput.value = data.path;
+      mainUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      btn.textContent = 'Uploaded ✓';
+      setTimeout(() => { btn.textContent = 'Upload'; }, 2500);
+    } catch (err) {
+      btn.textContent = 'Upload';
+      if (typeof showNoticeModal === 'function') showNoticeModal('Upload failed', String(err.message || err));
+    } finally {
+      btn.disabled = false;
+      picker.value = '';
+    }
+  });
+})();
 
 mainUrlInput.addEventListener('input', (e) => {
   const url = e.target.value.trim();
@@ -3738,9 +3792,14 @@ function saveTabJobStorage(tabKey, info) {
   } catch (e) {}
 }
 
+function isUploadedLocalSource(str) {
+  return /source_local_[0-9a-f]{12}_/.test(String(str || ''));
+}
+
 function isValidMediaUrl(str) {
   if (!str) return false;
   const s = str.trim();
+  if (isUploadedLocalSource(s)) return true;
   if (!s.startsWith('http://') && !s.startsWith('https://')) return false;
   try {
     const u = new URL(s);
@@ -3830,7 +3889,7 @@ async function triggerAction() {
     mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
     setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
     const emptyMsg = currentMainTab === 'clipper'
-      ? 'Enter a YouTube video URL.'
+      ? 'Enter a YouTube, Twitch, Dropbox or Google Drive URL.'
       : 'Enter a YouTube, Instagram, or TikTok video URL.';
     showNoticeModal('URL is required', emptyMsg);
     return;
@@ -3841,24 +3900,26 @@ async function triggerAction() {
     mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
     setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
     const invalidMsg = currentMainTab === 'clipper'
-      ? 'The YouTube URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com or youtu.be.'
+      ? 'The URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com, twitch.tv, dropbox.com or drive.google.com.'
       : 'The video URL is invalid or incomplete. Make sure it starts with https:// and belongs to a supported platform.';
     showNoticeModal('Invalid URL', invalidMsg);
     return;
   }
 
   if (currentMainTab === 'clipper') {
-    let isClipperHost = false;
+    let isClipperHost = isUploadedLocalSource(url);
     try {
       const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
       isClipperHost = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be')
-        || host === 'twitch.tv' || host.endsWith('.twitch.tv');
+        || host === 'twitch.tv' || host.endsWith('.twitch.tv')
+        || host === 'dropbox.com' || host.endsWith('.dropbox.com') || host.endsWith('.dropboxusercontent.com')
+        || host === 'drive.google.com';
     } catch (_) {}
     if (!isClipperHost) {
       mainUrlInput.focus();
       mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
       setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
-      showNoticeModal('YouTube or Twitch URL required', 'AI Clipper supports YouTube video URLs and Twitch VOD URLs only. Switch to Studio to download Instagram or TikTok links.');
+      showNoticeModal('YouTube, Twitch, Dropbox, Drive or local file required', 'AI Clipper supports YouTube, Twitch VOD, public Dropbox and Google Drive file links, or an uploaded local file. Switch to Studio to download Instagram or TikTok links.');
       return;
     }
   }

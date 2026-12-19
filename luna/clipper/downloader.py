@@ -8,6 +8,7 @@ Returns a local mp4 path so the rest of the local pipeline can read it
 directly off disk.
 """
 import copy
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,8 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
+from urllib.request import Request, urlopen
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..cookies import run_ydl_with_cookie_fallback, youtube_cookie_file
@@ -275,6 +277,186 @@ def _resolve_local_path(source: str) -> Optional[str]:
 
     return None
 
+
+
+def is_dropbox_url(source: str) -> bool:
+    """True for dropbox.com share links and dl.dropboxusercontent.com direct links."""
+    host = (urlparse(str(source or "")).hostname or "").lower()
+    return host == "dropbox.com" or host.endswith(".dropbox.com") or host.endswith(".dropboxusercontent.com")
+
+
+def normalize_dropbox_url(source: str) -> str:
+    """Turn a Dropbox share link into a direct-download URL (dl=1).
+
+    Share links serve an HTML preview page; dl=1 forces the file itself.
+    rlkey/st tokens are preserved. Direct usercontent links pass through.
+    """
+    parsed = urlparse(str(source).strip())
+    host = (parsed.hostname or "").lower()
+    if host.endswith(".dropboxusercontent.com"):
+        return source
+    qs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in ("dl", "raw")]
+    qs.append(("dl", "1"))
+    return urlunparse(parsed._replace(query=urlencode(qs)))
+
+
+def _dropbox_filename(url: str, content_disposition: str = "") -> str:
+    m = re.search(r"filename\*=UTF-8''([^;]+)", content_disposition or "", re.IGNORECASE)
+    if not m:
+        m = re.search(r'filename="?([^";]+)"?', content_disposition or "", re.IGNORECASE)
+    name = unquote(m.group(1)).strip() if m else unquote(Path(urlparse(url).path).name)
+    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .") or "dropbox_source.mp4"
+    if "." not in name:
+        name += ".mp4"
+    return name
+
+
+def download_dropbox_local(video_url: str, out_dir: Optional[str] = None,
+                           progress_hook: Optional[Callable] = None) -> str:
+    """Download a public Dropbox share link into the shared cache.
+
+    Cached by hash of the share URL, so re-running the same link reuses the
+    file. Raises with a plain message when the link serves HTML instead of
+    a file (private/password link, or a folder link).
+    """
+    raw_out_dir = out_dir or local_output_dir()
+    if "=" in str(raw_out_dir) or not str(raw_out_dir).strip():
+        raw_out_dir = "output"
+    use_shared_cache = out_dir is None or _is_under_output_dir(raw_out_dir)
+    download_dir = shared_video_cache_dir() if use_shared_cache else raw_out_dir
+    os.makedirs(download_dir, exist_ok=True)
+
+    cache_key = hashlib.sha1(str(video_url).strip().encode()).hexdigest()[:12]
+    for existing in Path(download_dir).glob(f"source_dropbox_{cache_key}_*"):
+        if existing.is_file() and existing.stat().st_size > 0:
+            print(f"[download/dropbox] reusing cached download: {existing}", flush=True)
+            _set_last_download_info({"id": cache_key, "title": existing.stem, "channel": "Dropbox",
+                                     "duration": 0, "heatmap": [], "chapters": []})
+            return str(existing)
+
+    direct_url = normalize_dropbox_url(video_url)
+    print(f"[download/dropbox] {video_url} -> {download_dir}/", flush=True)
+    req = Request(direct_url, headers={"User-Agent": "Mozilla/5.0 (Luna local clipper)"})
+    with urlopen(req, timeout=60) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise RuntimeError(
+                "Dropbox link returned a web page, not a video file. "
+                "Use a public share link to a single video file (not a folder, "
+                "not password-protected)."
+            )
+        filename = _dropbox_filename(video_url, resp.headers.get("Content-Disposition") or "")
+        dest = os.path.join(download_dir, f"source_dropbox_{cache_key}_{filename}")
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        tmp_path = dest + ".part"
+        with open(tmp_path, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                if progress_hook:
+                    try:
+                        progress_hook({"status": "downloading", "downloaded_bytes": done,
+                                       "total_bytes": total or None,
+                                       "filename": dest})
+                    except Exception:
+                        pass
+        if total and done < total:
+            os.unlink(tmp_path)
+            raise RuntimeError(f"Dropbox download incomplete ({done}/{total} bytes). Try again.")
+        os.replace(tmp_path, dest)
+
+    _set_last_download_info({"id": cache_key, "title": Path(filename).stem, "channel": "Dropbox",
+                             "duration": 0, "heatmap": [], "chapters": []})
+    if use_shared_cache:
+        prune_video_cache(download_dir, protect_paths={os.path.abspath(dest)})
+    print(f"[download/dropbox] ready: {dest}", flush=True)
+    return dest
+
+
+def extract_gdrive_file_id(source: str) -> Optional[str]:
+    """File id from drive.google.com/file/d/<id>/..., /open?id=, /uc?id= links."""
+    parsed = urlparse(str(source or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host not in ("drive.google.com", "docs.google.com"):
+        return None
+    m = re.search(r"/file/d/([A-Za-z0-9_-]{10,})", parsed.path)
+    if m:
+        return m.group(1)
+    ids = parse_qs(parsed.query).get("id") or []
+    return ids[0] if ids and re.fullmatch(r"[A-Za-z0-9_-]{10,}", ids[0]) else None
+
+
+def is_gdrive_url(source: str) -> bool:
+    return extract_gdrive_file_id(source) is not None
+
+
+def download_gdrive_local(video_url: str, out_dir: Optional[str] = None,
+                          progress_hook: Optional[Callable] = None) -> str:
+    """Download a public ('anyone with the link') Google Drive file.
+
+    Uses the drive.usercontent direct endpoint with confirm=t to pass the
+    large-file virus-scan interstitial. Cached by file id. Private files
+    return an HTML login page and error plainly.
+    """
+    file_id = extract_gdrive_file_id(video_url)
+    if not file_id:
+        raise RuntimeError("Google Drive link has no file id. Use a share link to a single video file, not a folder.")
+    raw_out_dir = out_dir or local_output_dir()
+    if "=" in str(raw_out_dir) or not str(raw_out_dir).strip():
+        raw_out_dir = "output"
+    use_shared_cache = out_dir is None or _is_under_output_dir(raw_out_dir)
+    download_dir = shared_video_cache_dir() if use_shared_cache else raw_out_dir
+    os.makedirs(download_dir, exist_ok=True)
+    for existing in Path(download_dir).glob(f"source_gdrive_{file_id}_*"):
+        if existing.is_file() and existing.stat().st_size > 0:
+            print(f"[download/gdrive] reusing cached download: {existing}", flush=True)
+            _set_last_download_info({"id": file_id, "title": existing.stem, "channel": "Google Drive",
+                                     "duration": 0, "heatmap": [], "chapters": []})
+            return str(existing)
+    direct_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    print(f"[download/gdrive] {video_url} -> {download_dir}/", flush=True)
+    req = Request(direct_url, headers={"User-Agent": "Mozilla/5.0 (Luna local clipper)"})
+    with urlopen(req, timeout=60) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise RuntimeError(
+                "Google Drive link returned a web page, not a video file. "
+                "Share it as 'anyone with the link' and link a single video file, not a folder. "
+                "If it is already public, its download quota may be exhausted."
+            )
+        filename = _dropbox_filename("", resp.headers.get("Content-Disposition") or "")
+        if filename == "dropbox_source.mp4":
+            filename = f"gdrive_{file_id}.mp4"
+        dest = os.path.join(download_dir, f"source_gdrive_{file_id}_{filename}")
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        tmp_path = dest + ".part"
+        with open(tmp_path, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk); done += len(chunk)
+                if progress_hook:
+                    try:
+                        progress_hook({"status": "downloading", "downloaded_bytes": done,
+                                       "total_bytes": total or None, "filename": dest})
+                    except Exception:
+                        pass
+        if total and done < total:
+            os.unlink(tmp_path)
+            raise RuntimeError(f"Google Drive download incomplete ({done}/{total} bytes). Try again.")
+        os.replace(tmp_path, dest)
+    _set_last_download_info({"id": file_id, "title": Path(filename).stem, "channel": "Google Drive",
+                             "duration": 0, "heatmap": [], "chapters": []})
+    if use_shared_cache:
+        prune_video_cache(download_dir, protect_paths={os.path.abspath(dest)})
+    print(f"[download/gdrive] ready: {dest}", flush=True)
+    return dest
 
 def _existing_download(out_dir: str, video_id: str, fmt: str) -> Optional[str]:
     """Return a cached download for this id at the requested height or higher.
@@ -564,6 +746,15 @@ def download_youtube_local(
     if local_path:
         print(f"[download/local] using local file: {local_path}", flush=True)
         return local_path
+
+    if is_dropbox_url(video_url):
+        if source_start_sec is not None or source_end_sec is not None:
+            print("[download/dropbox] source range ignored for Dropbox (full file)", flush=True)
+        return download_dropbox_local(video_url, out_dir=out_dir, progress_hook=progress_hook)
+    if is_gdrive_url(video_url):
+        if source_start_sec is not None or source_end_sec is not None:
+            print("[download/gdrive] source range ignored for Google Drive (full file)", flush=True)
+        return download_gdrive_local(video_url, out_dir=out_dir, progress_hook=progress_hook)
 
     yt_dlp = _import_ytdlp()
     raw_out_dir = out_dir or local_output_dir()

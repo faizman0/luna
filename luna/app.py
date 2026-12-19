@@ -424,6 +424,8 @@ def external_url_problem(url: str) -> Optional[str]:
     if not url or not isinstance(url, str) or not url.strip():
         return "Enter a video link first."
     url = url.strip()
+    if _is_uploaded_local_source(url):
+        return None
     try:
         parsed = urllib.parse.urlparse(url)
     except Exception:
@@ -436,7 +438,7 @@ def external_url_problem(url: str) -> Optional[str]:
     hostname_lower = hostname.lower().strip("[]")
     # yt-dlp would fetch any URL it is given, so only hand it the sites Luna supports.
     if detect_platform(url) == "unknown":
-        return "Only YouTube, TikTok, Instagram and Twitch links are supported."
+        return "Only YouTube, TikTok, Instagram, Twitch, Dropbox, Google Drive links or an uploaded local file are supported."
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
@@ -639,11 +641,34 @@ _PLATFORM_DOMAINS = {
     "instagram.com": "instagram",
     "instagr.am": "instagram",
     "twitch.tv": "twitch",
+    "dropbox.com": "dropbox",
+    "dropboxusercontent.com": "dropbox",
+    "drive.google.com": "gdrive",
 }
+
+
+def _is_uploaded_local_source(url: str) -> bool:
+    """True only for files Luna itself saved via /api/upload-source.
+
+    Arbitrary local paths stay rejected: Luna can be reachable on LAN, so a
+    request must not be able to point the clipper at any file on disk.
+    """
+    try:
+        candidate = os.path.abspath(str(url or "").strip())
+        cache_dir = os.path.abspath(os.path.join(OUTPUT_DIR, "_cache"))
+        return (
+            os.path.commonpath([cache_dir, candidate]) == cache_dir
+            and os.path.basename(candidate).startswith("source_local_")
+            and os.path.isfile(candidate)
+        )
+    except (ValueError, OSError):
+        return False
 
 
 def detect_platform(url: str) -> str:
     """Platform from the URL's host name, so "evil.example/?youtube.com" stays unknown."""
+    if _is_uploaded_local_source(url):
+        return "local"
     try:
         host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
     except ValueError:
@@ -691,10 +716,10 @@ def _enforce_youtube_short_policy(req: "ProcessRequest") -> "ProcessRequest":
 def _enforce_ai_clip_platform_policy(req: "ProcessRequest") -> None:
     """Reject non-supported URLs when AI Clipper is requested."""
     plat = detect_platform(req.url)
-    if req.action in ("type_yt_ai_clip", "ai_clip") and plat not in ("youtube", "twitch"):
+    if req.action in ("type_yt_ai_clip", "ai_clip") and plat not in ("youtube", "twitch", "dropbox", "gdrive", "local"):
         raise HTTPException(
             status_code=400,
-            detail="AI Clipper only supports YouTube and Twitch URLs. Use Downloader in Studio for Instagram or TikTok.",
+            detail="AI Clipper only supports YouTube, Twitch, Dropbox, Google Drive URLs or an uploaded local file. Use Downloader in Studio for Instagram or TikTok.",
         )
 
 
@@ -2164,6 +2189,7 @@ def _save_project_to_vault(
                     "aspect_ratio", "thumbnail", "burned_captions", "hook_5s", "cue_spans",
                     "clip_mode", "signal_tags",
                     "boundary_warning", "boundary_flags", "boundary_opening", "boundary_closing",
+                    "boundary_fallback",
                 ]:
                     if is_zero_api_item and extra_k in ("score", "caption"):
                         continue
@@ -2690,6 +2716,9 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     if is_zero_api_clip:
                         rec["clip_mode"] = "zero_api"
                         rec["signal_tags"] = list(s.get("signal_tags") or [])
+                    for bk in ("boundary_warning", "boundary_flags", "boundary_fallback"):
+                        if s.get(bk) not in (None, "", []):
+                            rec[bk] = s.get(bk)
                     cleaned_shorts.append(rec)
 
             jobs[job_id]["results"] = cleaned_shorts
@@ -2745,6 +2774,11 @@ def _worker_process(job_id: str, req: ProcessRequest):
                             "burned_captions": bool(req.burn_captions),
                             "hook_5s": bool(s.get("hook_5s")),
                             "cue_spans": s.get("cue_spans"),
+                            "boundary_warning": s.get("boundary_warning"),
+                            "boundary_flags": s.get("boundary_flags"),
+                            "boundary_opening": s.get("boundary_opening"),
+                            "boundary_closing": s.get("boundary_closing"),
+                            "boundary_fallback": s.get("boundary_fallback"),
                         }
                         if is_zero_api_clip:
                             proj_item["clip_mode"] = "zero_api"
@@ -3330,6 +3364,46 @@ def _missing_ai_clip_api_keys() -> Optional[str]:
         return f"{only} API key is required for AI Short Clips."
     joined = " and ".join(missing)
     return f"{joined} API keys are required for AI Short Clips."
+
+
+@app.post("/api/upload-source")
+async def api_upload_source(request: Request, filename: str = Query("upload.mp4")):
+    """Save a local video upload (raw body, no multipart dep) into source cache."""
+    import hashlib as _hashlib
+
+    raw_name = os.path.basename(filename or "upload.mp4")
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+        raise HTTPException(status_code=400, detail="Upload a video file (.mp4, .mov, .mkv, .webm, .m4v).")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_name).strip(" .") or f"upload{ext}"
+    cache_dir = os.path.join(OUTPUT_DIR, "_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp_path = os.path.join(cache_dir, f".upload_{uuid.uuid4().hex[:8]}.part")
+    digest = _hashlib.sha1()
+    size = 0
+    try:
+        with open(tmp_path, "wb") as fh:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        dest = os.path.join(cache_dir, f"source_local_{digest.hexdigest()[:12]}_{safe_name}")
+        if os.path.exists(dest) and os.path.getsize(dest) == size:
+            os.unlink(tmp_path)
+        else:
+            os.replace(tmp_path, dest)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    print(f"[upload/local] {raw_name} ({size} bytes) -> {dest}", flush=True)
+    return {"status": "uploaded", "path": dest, "filename": raw_name, "size": size}
 
 
 @app.post("/api/process")
