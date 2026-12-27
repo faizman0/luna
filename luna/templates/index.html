@@ -912,6 +912,14 @@
               </div>
             </div>
 
+            <!-- Multi-select for bulk delete -->
+            <button type="button" id="vaultSelectModeBtn" onclick="toggleVaultSelectMode()"
+              class="flex-shrink-0 h-9 px-3.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.09] text-zinc-200 text-xs font-sans font-medium cursor-pointer transition flex items-center gap-1.5"
+              aria-pressed="false" title="Select multiple workspaces to delete">
+              <i data-lucide="check-square" class="w-3.5 h-3.5" aria-hidden="true"></i>
+              <span id="vaultSelectModeLabel">Select</span>
+            </button>
+
             <!-- Instant Live Search Input -->
             <div class="relative w-full sm:w-56 flex-shrink-0">
               <i data-lucide="search"

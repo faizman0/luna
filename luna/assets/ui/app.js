@@ -9054,6 +9054,11 @@ function getVisibleSelectableVaultIds() {
     .filter(Boolean);
 }
 
+function toggleVaultSelectMode() {
+  if (vaultSelectionMode) exitVaultSelectionMode();
+  else enterVaultSelectionMode(null);
+}
+
 function enterVaultSelectionMode(initialId) {
   vaultFileSelectionMode = false;
   vaultFileSelectedIds.clear();
@@ -9094,6 +9099,12 @@ function syncVaultSelectionUI() {
     grid.querySelectorAll('.vault-card').forEach(card => {
       card.classList.toggle('is-selected', vaultSelectionMode && vaultSelectedIds.has(card.dataset.projectId));
     });
+  }
+  const selectBtn = document.getElementById('vaultSelectModeBtn');
+  if (selectBtn) {
+    selectBtn.setAttribute('aria-pressed', vaultSelectionMode ? 'true' : 'false');
+    const lbl = document.getElementById('vaultSelectModeLabel');
+    if (lbl) lbl.textContent = vaultSelectionMode ? 'Cancel' : 'Select';
   }
   if (vaultFileSelectionMode) return;
   const ids = getVisibleSelectableVaultIds();

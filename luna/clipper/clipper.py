@@ -402,7 +402,7 @@ def _analyze_framing_features(
     except Exception:
         return fallback
 
-    det_w = min(480, max(160, src_w - (src_w % 2)))
+    det_w = min(960, max(160, src_w - (src_w % 2)))
     det_h = max(90, int(round(src_h * (det_w / float(max(1, src_w))))))
     det_h = max(2, det_h - (det_h % 2))
     detector_kind, detector = _create_face_detector(cv2, det_w, det_h)
@@ -678,6 +678,26 @@ def _resolve_gaming_vf(
 
     manual = gc.get("mode") == "manual"
     fc = analysis.get("facecam")
+    if not fc and not manual:
+        # Stationary-facecam detection missed (small PiP, head movement):
+        # use the strongest persistent face track as the facecam anchor.
+        best_track = None
+        for sh in analysis.get("shots") or []:
+            for tr in sh.get("tracks") or []:
+                if tr.get("presence", 0) >= 0.30 and (
+                    best_track is None
+                    or tr["presence"] * tr["w"] > best_track["presence"] * best_track["w"]
+                ):
+                    best_track = tr
+        if best_track is not None:
+            fc = {
+                "cx": best_track["cx"] / float(max(1, src_w)),
+                "cy": best_track["cy"] / float(max(1, src_h)),
+                "w": best_track["w"] / float(max(1, src_w)),
+                "h": best_track["h"] / float(max(1, src_h)),
+                "rect": None,
+            }
+            print("[clip/gaming] facecam detection missed; using strongest face track for split", flush=True)
     if manual and gc.get("facecam"):
         rx, ry, rw, rh = [float(v) for v in gc["facecam"]]
         top_box = _fit_crop_box(rw * src_w, rh * src_h, rx * src_w, ry * src_h, src_w, src_h)
