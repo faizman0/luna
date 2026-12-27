@@ -32,6 +32,7 @@ CATEGORY_MAP = {
     "tiktok_video": "04-TikTok-Clean",
     "youtube_audio": "05-Audio-MP3",
     "kick_video": "06-Kick",
+    "twitch_video": "06-Twitch-Full",
 }
 
 ACTION_CATEGORY_MAP = {
@@ -58,6 +59,8 @@ ACTION_CATEGORY_MAP = {
     "mp3": "05-Audio-MP3",
     "audio_mp3": "05-Audio-MP3",
     "youtube_audio": "05-Audio-MP3",
+    "type_twitch_video": "06-Twitch-Full",
+    "type_twitch_clip": "06-Twitch-Full",
 }
 
 WORKSPACE_SUBDIRS = frozenset({*CATEGORY_MAP.values(), "01-AI-Clipper"})

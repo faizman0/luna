@@ -17,9 +17,9 @@ import uvicorn
 def main() -> None:
     host = os.getenv("LUNA_HOST", "127.0.0.1")
     try:
-        port = int(os.getenv("LUNA_PORT", "8000"))
+        port = int(os.getenv("LUNA_PORT", "9000"))
     except ValueError:
-        port = 8000
+        port = 9000
     uvicorn.run("luna.app:app", host=host, port=port, reload=True, reload_dirs=["luna"])
 
 

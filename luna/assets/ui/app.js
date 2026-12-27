@@ -18,6 +18,7 @@ var clipperFilesCache = [];
 
 var currentPlatform = 'youtube';
 var currentYtSub = 'type_yt_video';
+var currentTwitchSub = 'type_twitch_video';
 var currentIgSub = 'type_ig_reels';
 var currentTtSub = 'type_tt_video';
 var currentKickSub = 'type_kick_video';
@@ -41,7 +42,7 @@ var latestVideoDurationSec = { url: '', duration: 0 };
 var infoFetchController = null;
 
 function isAiClipAction(act) {
-  return act === 'type_yt_ai_clip' || act === 'ai_clip';
+  return act === 'type_yt_ai_clip' || act === 'ai_clip' || act === 'type_twitch_clip';
 }
 
 function getHeroTabForAction(act) {
@@ -568,6 +569,10 @@ if (window.lucide && typeof window.lucide.createIcons === 'function') {
 }
 
 const SUB_FEATURES = {
+  twitch: [
+    { id: 'type_twitch_video', label: 'Twitch VOD', desc: 'Download selected VOD range', icon: 'film', btnText: 'Download', drawer: 'twitch-range' },
+    { id: 'type_twitch_clip', label: 'AI Short Clips', desc: 'Clip selected VOD range', icon: 'sparkles', btnText: 'Generate', drawer: 'ai-clip' }
+  ],
   youtube: [
     { id: 'type_yt_video', label: 'Full HD Video', desc: '1080p / 720p MP4', icon: 'film', btnText: 'Download', drawer: 'quality' },
     { id: 'type_yt_mp3', label: 'Audio MP3', desc: '320kbps High Quality', icon: 'music', btnText: 'Download', drawer: null },
@@ -589,17 +594,19 @@ const SUB_FEATURES = {
 
 function resolveCurrentAction() {
   if (currentMainTab === 'clipper') {
-    return 'type_yt_ai_clip';
+    return currentPlatform === 'twitch' ? 'type_twitch_clip' : 'type_yt_ai_clip';
   }
+  if (currentPlatform === 'twitch') return currentTwitchSub;
   if (currentPlatform === 'youtube') return currentYtSub;
   if (currentPlatform === 'instagram') return currentIgSub;
   if (currentPlatform === 'tiktok') return currentTtSub;
   if (currentPlatform === 'kick') return currentKickSub;
+  if (currentPlatform === 'twitch') return currentTwitchSub;
   return 'type_yt_video';
 }
 
 function getPlatformSub(plat) {
-  return { youtube: currentYtSub, instagram: currentIgSub, tiktok: currentTtSub, kick: currentKickSub }[plat] || currentYtSub;
+  return { youtube: currentYtSub, instagram: currentIgSub, tiktok: currentTtSub, kick: currentKickSub, twitch: currentTwitchSub }[plat] || currentYtSub;
 }
 
 function syncTabActivityDots() {
@@ -876,6 +883,7 @@ function getSidebarProjectBadgeLabel(proj) {
     ig_reels: 'Reels',
     tt_video: 'TikTok',
     kick_video: 'Kick',
+    twitch_video: 'Twitch',
     yt_video: 'Video',
   };
   return map[bucket] || 'Workspace';
@@ -983,6 +991,7 @@ function applyPlatformVisuals(platform) {
   const labelEl = document.getElementById('currentPlatformLabel');
   const iconEl = document.getElementById('currentPlatformIcon');
   const platMap = {
+    twitch: { label: 'Twitch', icon: '/assets/twitch-logo.svg' },
     youtube: { label: 'YouTube', icon: '/assets/youtube-logo.svg?v=3' },
     instagram: { label: 'Reels', icon: '/assets/instagram-logo.svg?v=3' },
     tiktok: { label: 'TikTok', icon: '/assets/tiktok-logo.svg?v=3' },
@@ -1299,7 +1308,9 @@ function syncHeroModeUI() {
   if (subWrap) subWrap.classList.toggle('hidden', isClipper);
 
   const platWrap = document.getElementById('platformSelectorWrap');
-  if (platWrap) platWrap.classList.toggle('hidden', isClipper);
+  // Keep the platform selector visible on the Clipper tab too: AI Clipper
+  // supports YouTube and Twitch, so the user must be able to pick Twitch.
+  if (platWrap) platWrap.classList.toggle('hidden', false);
 
   const heroCapsule = document.getElementById('heroInputCapsule');
   if (heroCapsule) {
@@ -1326,9 +1337,11 @@ function syncHeroModeUI() {
 
   if (isClipper) {
     closeDropdownSmoothly('platformMenu', 'platformChevron', 'platformDropdownBtn', 0);
-    currentPlatform = 'youtube';
-    applyPlatformVisuals('youtube');
-    if (mainUrlInput) mainUrlInput.placeholder = 'Paste a YouTube or Kick VOD link';
+    // AI Clipper supports YouTube and Twitch: keep the chosen platform,
+    // only fall back to YouTube for platforms the clipper cannot handle.
+    if (currentPlatform !== 'twitch' && currentPlatform !== 'youtube' && currentPlatform !== 'kick') currentPlatform = 'youtube';
+    applyPlatformVisuals(currentPlatform);
+    if (mainUrlInput) mainUrlInput.placeholder = currentPlatform === 'twitch' ? 'Paste a Twitch VOD link' : 'Paste a YouTube link';
     const action = resolveCurrentAction();
     setMainActionLabel('Generate');
     updateDrawer({ id: action, label: 'AI Short Clips', btnText: 'Generate', drawer: 'ai-clip' });
@@ -1408,7 +1421,7 @@ function isYoutubeShortUrl(url) {
   }
 }
 
-const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com', 'kick.com'];
+const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com', 'kick.com', 'twitch.tv', 'dropbox.com', 'dropboxusercontent.com', 'drive.google.com'];
 const QUALITY_LABELS = { '1080': '1080p FHD', '720': '720p HD' };
 
 function isSupportedMediaHost(hostname) {
@@ -1460,6 +1473,21 @@ function extractVideoInfoInstant(url) {
       thumbnail: null,
       title: 'Loading Kick title...'
     };
+  }
+  if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) {
+    return { platform: 'Twitch', thumbnail: null, title: 'Loading Twitch title...' };
+  }
+  if (isUploadedLocalSource(url)) {
+    const name = String(url).split('/').pop().replace(/^source_local_[0-9a-f]{12}_/, '');
+    return { platform: 'Local file', thumbnail: null, title: name };
+  }
+  if (host === 'drive.google.com') {
+    return { platform: 'Google Drive', thumbnail: null, title: 'Google Drive video' };
+  }
+  if (host === 'dropbox.com' || host.endsWith('.dropbox.com') || host.endsWith('.dropboxusercontent.com')) {
+    let name = 'Dropbox video';
+    try { name = decodeURIComponent(new URL(url).pathname.split('/').pop() || name); } catch (_) {}
+    return { platform: 'Dropbox', thumbnail: null, title: name };
   }
   return null;
 }
@@ -1531,6 +1559,48 @@ function fastPreview(url) {
       .catch(() => {});
   }
 }
+
+// Local file upload: button + hidden picker injected beside the URL input.
+(function initLocalUpload() {
+  if (!mainUrlInput || document.getElementById('localUploadBtn')) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.id = 'localUploadBtn';
+  btn.textContent = 'Upload';
+  btn.title = 'Upload a local video file as clip source';
+  btn.className = 'flex-shrink-0 h-7 sm:h-[30px] px-2.5 sm:px-3 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.14] text-[11px] sm:text-[12px] font-sans font-medium text-white cursor-pointer transition-colors duration-150';
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'video/mp4,video/quicktime,video/x-matroska,video/webm,.m4v';
+  picker.className = 'hidden';
+  picker.id = 'localUploadPicker';
+  mainUrlInput.insertAdjacentElement('afterend', btn);
+  btn.insertAdjacentElement('afterend', picker);
+  btn.addEventListener('click', () => picker.click());
+  picker.addEventListener('change', async () => {
+    const f = picker.files && picker.files[0];
+    if (!f) return;
+    btn.disabled = true;
+    btn.textContent = 'Uploading…';
+    try {
+      const res = await fetch('/api/upload-source?filename=' + encodeURIComponent(f.name), {
+        method: 'POST', body: f, headers: { 'Content-Type': f.type || 'application/octet-stream' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      mainUrlInput.value = data.path;
+      mainUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      btn.textContent = 'Uploaded ✓';
+      setTimeout(() => { btn.textContent = 'Upload'; }, 2500);
+    } catch (err) {
+      btn.textContent = 'Upload';
+      if (typeof showNoticeModal === 'function') showNoticeModal('Upload failed', String(err.message || err));
+    } finally {
+      btn.disabled = false;
+      picker.value = '';
+    }
+  });
+})();
 
 mainUrlInput.addEventListener('input', (e) => {
   const url = e.target.value.trim();
@@ -1757,6 +1827,13 @@ function detectUrlPlatform(url) {
     } else {
       // AI Clipper has one form for every source, so a VOD link stays where it is.
       syncYoutubeShortLockUI();
+    }
+    return;
+  }
+  if (host === 'twitch.tv' || host.endsWith('.twitch.tv') || (!host && checkHost.includes('twitch.tv'))) {
+    isYoutubeShortLocked = false;
+    if (currentPlatform !== 'twitch') {
+      switchPlatform('twitch', false);
     }
     return;
   }
@@ -2010,7 +2087,9 @@ function selectPlatformBadge(plat) {
 
 // Platform Switcher
 function switchPlatform(plat, manualSwitch = false) {
-  if (currentMainTab === 'clipper' && plat !== 'youtube') {
+  // AI Clipper supports YouTube and Twitch: only bounce to Studio for
+  // platforms the clipper cannot handle (Instagram / TikTok).
+  if (currentMainTab === 'clipper' && plat !== 'youtube' && plat !== 'twitch' && plat !== 'kick') {
     currentPlatform = plat;
     switchMainTab('studio', { updateUrl: true });
   }
@@ -2028,12 +2107,14 @@ function switchPlatform(plat, manualSwitch = false) {
   });
 
   const labels = {
+    twitch: 'Twitch',
     youtube: 'YouTube',
     instagram: 'Reels',
     tiktok: 'TikTok',
     kick: 'Kick'
   };
   const icons = {
+    twitch: '/assets/twitch-logo.svg',
     youtube: '/assets/youtube-logo.svg?v=3',
     instagram: '/assets/instagram-logo.svg?v=3',
     tiktok: '/assets/tiktok-logo.svg?v=3',
@@ -2070,7 +2151,8 @@ function switchPlatform(plat, manualSwitch = false) {
   if (subBtn) subBtn.style.cursor = 'pointer';
 
   // Update placeholder
-  if (plat === 'youtube') mainUrlInput.placeholder = 'Paste a YouTube link';
+  if (plat === 'twitch') mainUrlInput.placeholder = 'Paste a Twitch VOD link';
+  else if (plat === 'youtube') mainUrlInput.placeholder = 'Paste a YouTube link';
   else if (plat === 'instagram') mainUrlInput.placeholder = 'Paste link Reels';
   else if (plat === 'tiktok') mainUrlInput.placeholder = 'Paste link TikTok';
   else if (plat === 'kick') mainUrlInput.placeholder = 'Paste a Kick clip or VOD link';
@@ -2160,15 +2242,22 @@ function updateDrawer(feat) {
   const drawerQuality = document.getElementById('drawer-quality');
   const drawerQualityPill = document.getElementById('drawer-quality-pill');
   const drawerTrimmer = document.getElementById('drawer-trimmer');
+  const drawerTwitch = document.getElementById('drawer-twitch-range');
+  const twitchSourceUI = document.getElementById('twitchSourceRangeUI');
   const extraTrimmer = document.getElementById('trimExtraSegmentsWrapper');
 
-  [drawerAi, drawerQuality, drawerQualityPill, drawerTrimmer, extraTrimmer].forEach(el => {
+  [drawerAi, drawerQuality, drawerQualityPill, drawerTrimmer, drawerTwitch, extraTrimmer].forEach(el => {
     if (el) el.classList.add('hidden');
   });
+  if (twitchSourceUI) twitchSourceUI.classList.add('hidden');
 
   if (feat.drawer === 'ai-clip') {
     if (drawerQualityPill) drawerQualityPill.classList.remove('hidden');
     if (drawerAi) drawerAi.classList.remove('hidden');
+    // Show Twitch source range inputs when platform is Twitch in AI clipper
+    if (currentPlatform === 'twitch' && twitchSourceUI) {
+      twitchSourceUI.classList.remove('hidden');
+    }
   } else {
     if (aiOptionsPanelOpen) closeAiOptionsModal();
     if (feat.drawer === 'quality') {
@@ -2177,6 +2266,8 @@ function updateDrawer(feat) {
     } else if (feat.drawer === 'trimmer') {
       if (drawerTrimmer) drawerTrimmer.classList.remove('hidden');
       renderTrimSegments();
+    } else if (feat.drawer === 'twitch-range') {
+      if (drawerTwitch) drawerTwitch.classList.remove('hidden');
     }
   }
 }
@@ -3239,7 +3330,7 @@ function initTaskRows(action, qualityOverride, opts) {
   const qualityBadge = QUALITY_LABELS[activeTaskQuality] || `${activeTaskQuality}p`;
   highestJobProgress = 0;
 
-  const isAi = currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip';
+  const isAi = currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip' || currentActionType === 'type_twitch_clip';
   const optObj = opts || {};
   activeTaskUsePartial = isAi
     ? (typeof optObj.usePartial === 'boolean' ? optObj.usePartial : Boolean(aiFastMode))
@@ -3275,7 +3366,7 @@ function initTaskRows(action, qualityOverride, opts) {
 }
 
 function syncAiTaskLayout(pData) {
-  if (currentActionType !== 'type_yt_ai_clip' && currentActionType !== 'ai_clip') return;
+  if (currentActionType !== 'type_yt_ai_clip' && currentActionType !== 'ai_clip' && currentActionType !== 'type_twitch_clip') return;
   const stage = (pData && pData.stage) || '';
   const hasPartialHint = typeof pData?.use_partial_flow === 'boolean';
   let desiredPartial = activeTaskUsePartial;
@@ -3611,6 +3702,9 @@ function getPipelineLabel(act) {
   if (act === 'type_yt_ai_clip' || act === 'ai_clip') {
     return `AI Clipper (${selectedRatio || '9:16'})`;
   }
+  if (act === 'type_twitch_clip') {
+    return `Twitch AI Clipper (${selectedRatio || '9:16'})`;
+  }
   if (act === 'type_yt_video') return `YouTube Full Video (${selectedQuality}p)`;
   if (act === 'type_yt_mp3' || act === 'type_ig_mp3' || act === 'type_tt_mp3' || act === 'type_kick_mp3') return 'Audio MP3 320kbps';
   if (act === 'type_yt_clip') return 'Manual Video Trimmer';
@@ -3791,9 +3885,14 @@ function saveTabJobStorage(tabKey, info) {
   } catch (e) {}
 }
 
+function isUploadedLocalSource(str) {
+  return /source_local_[0-9a-f]{12}_/.test(String(str || ''));
+}
+
 function isValidMediaUrl(str) {
   if (!str) return false;
   const s = str.trim();
+  if (isUploadedLocalSource(s)) return true;
   if (!s.startsWith('http://') && !s.startsWith('https://')) return false;
   try {
     const u = new URL(s);
@@ -3883,7 +3982,7 @@ async function triggerAction() {
     mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
     setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
     const emptyMsg = currentMainTab === 'clipper'
-      ? 'Enter a YouTube video URL.'
+      ? 'Enter a YouTube, Twitch, Kick, Dropbox or Google Drive URL.'
       : 'Enter a YouTube, Kick, Instagram, or TikTok video URL.';
     showNoticeModal('URL is required', emptyMsg);
     return;
@@ -3894,24 +3993,27 @@ async function triggerAction() {
     mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
     setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
     const invalidMsg = currentMainTab === 'clipper'
-      ? 'The video URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com, youtu.be or kick.com.'
+      ? 'The URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com, twitch.tv, kick.com, dropbox.com or drive.google.com.'
       : 'The video URL is invalid or incomplete. Make sure it starts with https:// and belongs to a supported platform.';
     showNoticeModal('Invalid URL', invalidMsg);
     return;
   }
 
   if (currentMainTab === 'clipper') {
-    let isYtHost = false;
+    let isClipperHost = isUploadedLocalSource(url);
     try {
       const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
-      isYtHost = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be')
-        || host === 'kick.com' || host.endsWith('.kick.com');
+      isClipperHost = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be')
+        || host === 'kick.com' || host.endsWith('.kick.com')
+        || host === 'twitch.tv' || host.endsWith('.twitch.tv')
+        || host === 'dropbox.com' || host.endsWith('.dropbox.com') || host.endsWith('.dropboxusercontent.com')
+        || host === 'drive.google.com';
     } catch (_) {}
-    if (!isYtHost) {
+    if (!isClipperHost) {
       mainUrlInput.focus();
       mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
       setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
-      showNoticeModal('YouTube or Kick URL required', 'AI Clipper supports YouTube videos and Kick VODs. Switch to Studio to download Instagram or TikTok links.');
+      showNoticeModal('YouTube, Twitch, Kick, Dropbox, Drive or local file required', 'AI Clipper supports YouTube, Twitch VOD, Kick VOD, public Dropbox and Google Drive file links, or an uploaded local file. Switch to Studio to download Instagram or TikTok links.');
       return;
     }
   }
@@ -3963,17 +4065,19 @@ const WORKSPACE_BUCKET_META = {
   ig_reels: { label: 'Instagram Reels', shortLabel: 'Instagram Reels', allowExisting: true },
   tt_video: { label: 'TikTok Video', shortLabel: 'TikTok', allowExisting: true },
   kick_video: { label: 'Kick Video', shortLabel: 'Kick', allowExisting: true },
+  twitch_video: { label: 'Twitch VOD', shortLabel: 'Twitch', allowExisting: true },
 };
 
 function getActionWorkspaceBucket(action, platform = '') {
   const act = String(action || '').trim().toLowerCase();
   const plat = String(platform || '').trim().toLowerCase();
-  if (act.includes('ai_clip')) return 'ai_clip';
+  if (act.includes('ai_clip') || act === 'type_twitch_clip') return 'ai_clip';
   if (act.includes('mp3') || act === 'audio_mp3' || act === 'youtube_audio' || plat.includes('audio')) return 'audio_mp3';
   if (act === 'type_yt_clip' || act === 'manual_clip' || act === 'clip' || act.includes('trim')) return 'yt_trim';
   if (act.includes('ig_reels') || act === 'instagram_video' || plat.includes('instagram')) return 'ig_reels';
   if (act.includes('tt_video') || act === 'tiktok_video' || plat.includes('tiktok')) return 'tt_video';
   if (act.includes('kick') || plat.includes('kick')) return 'kick_video';
+  if (act.includes('twitch') || plat.includes('twitch')) return 'twitch_video';
   return 'yt_video';
 }
 
@@ -3993,6 +4097,7 @@ function getProjectWorkspaceBucket(proj) {
   if (act.includes('ig_reels') || plat.includes('instagram') || cat.includes('instagram') || cat.includes('reels')) return 'ig_reels';
   if (act.includes('tt_video') || plat.includes('tiktok') || cat.includes('tiktok')) return 'tt_video';
   if (act.includes('kick') || plat.includes('kick') || cat.includes('kick')) return 'kick_video';
+  if (act.includes('twitch') || plat.includes('twitch') || cat.includes('twitch')) return 'twitch_video';
   return 'yt_video';
 }
 
@@ -4409,6 +4514,22 @@ async function confirmAndStartProcess() {
   await executeActualProcess(chosenWs, chosenMode);
 }
 
+function normalizeTwitchTimestamp(value) {
+  // Accept HH:MM:SS, MM:SS or plain seconds and always return HH:MM:SS,
+  // so '5:34' becomes '00:05:34'. Returns undefined for empty/invalid input.
+  const raw = String(value || '').trim();
+  if (!raw) return undefined;
+  const parts = raw.split(':').map(p => p.trim());
+  if (parts.length > 3 || parts.some(p => p === '' || Number.isNaN(Number(p)) || Number(p) < 0)) return undefined;
+  let total = 0;
+  for (const p of parts) total = total * 60 + Number(p);
+  if (!Number.isFinite(total)) return undefined;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = Math.floor(total % 60);
+  return [h, m, s].map(n => String(n).padStart(2, '0')).join(':');
+}
+
 async function executeActualProcess(workspaceName, workspaceMode = 'new') {
   if (isProcessStarting) return;
   isProcessStarting = true;
@@ -4513,6 +4634,8 @@ async function executeActualProcess(workspaceName, workspaceMode = 'new') {
       start_time: action === 'type_yt_clip' ? (getAllTrimSegments()[0]?.start_time || '00:00') : '00:00',
       end_time: action === 'type_yt_clip' ? (getAllTrimSegments()[0]?.end_time || '00:30') : '00:30',
       segments: action === 'type_yt_clip' ? getAllTrimSegments() : undefined,
+      source_start_time: (currentPlatform === 'twitch') ? normalizeTwitchTimestamp(document.getElementById('twitchSourceStartAI')?.value || document.getElementById('twitchSourceStart')?.value) : undefined,
+      source_end_time: (currentPlatform === 'twitch') ? normalizeTwitchTimestamp(document.getElementById('twitchSourceEndAI')?.value || document.getElementById('twitchSourceEnd')?.value) : undefined,
     };
 
     try {
@@ -4999,7 +5122,7 @@ function updateProgressUI(stage, data) {
     ? Math.min(100, Math.max(0, highestJobProgress))
     : resolveAiStepProgressPct(stage, pData);
 
-  if (currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip') {
+  if (currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip' || currentActionType === 'type_twitch_clip') {
     if (stage === 'queued' || stage === 'downloading') {
       const isPartialProbe = activeTaskUsePartial && !(pData && pData.download_speed);
       const rawDetail = (pData && pData.stage_detail) || '';
@@ -5351,7 +5474,7 @@ function renderOpusResults(data) {
       setTimeout(() => initAudioEvents(fileId), 20);
     } else {
       const fileId = `studio-vid-${idx}`;
-      const isPortraitDefault = currentPlatform === 'tiktok' || currentPlatform === 'instagram' || currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip';
+      const isPortraitDefault = currentPlatform === 'tiktok' || currentPlatform === 'instagram' || currentActionType === 'type_yt_ai_clip' || currentActionType === 'ai_clip' || currentActionType === 'type_twitch_clip';
       const itemMeta = resolveMediaRatioMeta(item.aspect_ratio, item.filename, isPortraitDefault);
       const itemIsWide = itemMeta.kind === 'landscape';
 
@@ -8090,6 +8213,7 @@ const LUNA_STORAGE_BUCKET_PALETTE = {
   ig_reels: { label: 'Instagram Reels', grad: ['#db2777', '#f472b6'], swatch: '#ec4899' },
   tt_video: { label: 'TikTok', grad: ['#0d9488', '#2dd4bf'], swatch: '#14b8a6' },
   kick_video: { label: 'Kick', grad: ['#65a30d', '#a3e635'], swatch: '#84cc16' },
+  twitch_video: { label: 'Twitch VOD', grad: ['#6441a5', '#a970ff'], swatch: '#9146ff' },
   audio_mp3: { label: 'Audio MP3', grad: ['#059669', '#34d399'], swatch: '#10b981' },
   other: { label: 'Other Media', grad: ['#52525b', '#a1a1aa'], swatch: '#71717a' },
 };
@@ -8165,7 +8289,7 @@ function renderSettingsStorageChart() {
 
   const rawList = Array.isArray(stats.breakdown) && stats.breakdown.length
     ? stats.breakdown
-    : ['ai_clip', 'yt_video', 'yt_trim', 'ig_reels', 'tt_video', 'kick_video', 'audio_mp3'].map((k) => ({
+    : ['ai_clip', 'yt_video', 'yt_trim', 'ig_reels', 'tt_video', 'kick_video', 'twitch_video', 'audio_mp3'].map((k) => ({
         key: k,
         label: LUNA_STORAGE_BUCKET_PALETTE[k].label,
         bytes: 0,
@@ -8307,6 +8431,11 @@ const VAULT_MODE_OPTIONS_BY_PLATFORM = {
     { id: 'video', label: 'Video MP4' },
     { id: 'audio', label: 'Audio MP3' },
   ],
+  twitch: [
+    { id: 'all', label: 'All Types' },
+    { id: 'clips', label: 'AI Clips' },
+    { id: 'video', label: 'Full Video' },
+  ],
   instagram: null,
 };
 
@@ -8364,6 +8493,9 @@ function getProjectPlatformKey(record) {
   }
   if (plat.includes('kick') || act.includes('kick') || cat.includes('kick')) {
     return 'kick';
+  }
+  if (plat.includes('twitch') || act.includes('twitch') || cat.includes('twitch')) {
+    return 'twitch';
   }
   if (plat.includes('youtube') || act.startsWith('type_yt_') || cat.includes('youtube') || cat.includes('01-ai-clips')) {
     return 'youtube';
@@ -8633,7 +8765,7 @@ function sortVaultProjects(list) {
 
 function updateVaultTabCounts() {
   const searched = vaultProjects.filter(p => matchesProjectSearch(p));
-  const counts = { all: searched.length, youtube: 0, instagram: 0, tiktok: 0, kick: 0 };
+  const counts = { all: searched.length, youtube: 0, instagram: 0, tiktok: 0, kick: 0, twitch: 0 };
   searched.forEach(proj => {
     const plat = getProjectPlatformKey(proj);
     if (plat in counts) counts[plat] += 1;
@@ -8645,6 +8777,7 @@ function updateVaultTabCounts() {
     instagram: 'vaultCountInstagram',
     tiktok: 'vaultCountTiktok',
     kick: 'vaultCountKick',
+    twitch: 'vaultCountTwitch',
   };
   Object.keys(elMap).forEach(key => {
     const el = document.getElementById(elMap[key]);
@@ -8701,6 +8834,9 @@ function getProjectMeter(proj) {
   }
   if (bucket === 'kick_video') {
     return { signal: 3, tone: '#84cc16', label: 'Kick' };
+  }
+  if (bucket === 'twitch_video') {
+    return { signal: 3, tone: '#9146ff', label: 'Twitch' };
   }
   if (bucket === 'yt_video') {
     return { signal: 3, tone: '#ef4444', label: 'YouTube' };
@@ -9098,6 +9234,11 @@ function getVisibleSelectableVaultIds() {
     .filter(Boolean);
 }
 
+function toggleVaultSelectMode() {
+  if (vaultSelectionMode) exitVaultSelectionMode();
+  else enterVaultSelectionMode(null);
+}
+
 function enterVaultSelectionMode(initialId) {
   vaultFileSelectionMode = false;
   vaultFileSelectedIds.clear();
@@ -9138,6 +9279,12 @@ function syncVaultSelectionUI() {
     grid.querySelectorAll('.vault-card').forEach(card => {
       card.classList.toggle('is-selected', vaultSelectionMode && vaultSelectedIds.has(card.dataset.projectId));
     });
+  }
+  const selectBtn = document.getElementById('vaultSelectModeBtn');
+  if (selectBtn) {
+    selectBtn.setAttribute('aria-pressed', vaultSelectionMode ? 'true' : 'false');
+    const lbl = document.getElementById('vaultSelectModeLabel');
+    if (lbl) lbl.textContent = vaultSelectionMode ? 'Cancel' : 'Select';
   }
   if (vaultFileSelectionMode) return;
   const ids = getVisibleSelectableVaultIds();

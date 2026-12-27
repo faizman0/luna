@@ -23,6 +23,7 @@ from .downloader import (
     download_youtube_local,
     get_last_download_info,
     is_kick_url,
+    parse_timestamp,
     probe_youtube_metadata,
     prune_video_cache,
     reset_last_download_info,
@@ -173,6 +174,8 @@ def generate_shorts(
     clip_duration_mode: str = "auto",
     min_clip_sec: int = 40,
     max_clip_sec: int = 55,
+    source_start_time: Optional[str] = None,
+    source_end_time: Optional[str] = None,
 ) -> Dict:
     """Run the full pipeline and return a structured result."""
     if cancel_event is not None and cancel_event.is_set():
@@ -296,8 +299,15 @@ def generate_shorts(
     if not use_partial_flow:
         if on_status:
             on_status("downloading")
+        src_start_s = parse_timestamp(source_start_time) if source_start_time else None
+        src_end_s = parse_timestamp(source_end_time) if source_end_time else None
         source_path = download_youtube_local(
-            youtube_url, fmt=source_download_fmt, out_dir=out_dir, progress_hook=progress_hook
+            youtube_url,
+            fmt=source_download_fmt,
+            out_dir=out_dir,
+            progress_hook=progress_hook,
+            source_start_sec=src_start_s,
+            source_end_sec=src_end_s,
         )
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("CANCELLED_BY_USER")
@@ -359,6 +369,11 @@ def generate_shorts(
         "max_clip_s": eff_max_clip_s,
         "polish_boundaries": True,
     }
+    # Auto mode: completeness wins over brevity — payoff extensions may run
+    # to a 90s hard cap instead of truncating at the 78s soft cap. Custom
+    # duration mode respects the user's own bounds.
+    if str(clip_duration_mode or "auto").strip().lower() != "custom":
+        hl_kwargs["hard_max_s"] = 90.0
     if heatmap:
         hl_kwargs["heatmap"] = heatmap
     chapters = info.get("chapters") or meta_info.get("chapters") or []
@@ -401,7 +416,30 @@ def generate_shorts(
     )
     all_highlights: List[Dict] = highlights_result.get("highlights", [])
     if not all_highlights:
-        raise RuntimeError("Highlight generator returned zero clips.")
+        # Say WHY instead of a bare zero-clips error: most often the range
+        # has almost no speech (music/intro/BRB screen), so no standalone
+        # viral moment exists for the model to pick.
+        _segs = transcript.get("segments", []) if isinstance(transcript, dict) else []
+        _speech_s = 0.0
+        for _s in _segs:
+            try:
+                _speech_s += max(0.0, float(_s.get("end", 0)) - float(_s.get("start", 0)))
+            except (TypeError, ValueError):
+                continue
+        _range_s = 0.0
+        try:
+            _range_s = float(transcript.get("duration") or (_segs[-1].get("end") if _segs else 0.0) or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            _range_s = 0.0
+        raise RuntimeError(
+            "Highlight generator returned zero clips: no standalone viral moment "
+            "was found in this range. "
+            f"Transcript has {len(_segs)} segments covering {_speech_s:.0f}s of speech "
+            f"in a {_range_s:.0f}s range "
+            f"(content type: {highlights_result.get('content_type', 'unknown')}). "
+            "Try a range where the streamer is actually talking or playing, "
+            "not music, intro, or a BRB screen."
+        )
     windows_total = int(highlights_result.get("windows_total", 0) or 0)
     windows_failed = int(highlights_result.get("windows_failed", 0) or 0)
     coverage_pct = float(
@@ -465,8 +503,15 @@ def generate_shorts(
             if on_status:
                 on_status("workflow_full")
                 on_status("downloading")
+            src_start_s = parse_timestamp(source_start_time) if source_start_time else None
+            src_end_s = parse_timestamp(source_end_time) if source_end_time else None
             source_path = download_youtube_local(
-                youtube_url, fmt=source_download_fmt, out_dir=out_dir, progress_hook=progress_hook
+                youtube_url,
+                fmt=source_download_fmt,
+                out_dir=out_dir,
+                progress_hook=progress_hook,
+                source_start_sec=src_start_s,
+                source_end_sec=src_end_s,
             )
 
     print(f"[pipeline] cropping {len(top)} of {len(all_highlights)} candidates", flush=True)

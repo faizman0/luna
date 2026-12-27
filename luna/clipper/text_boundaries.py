@@ -33,6 +33,7 @@ _TRAILING_HANGING_WORDS: Set[str] = {
     "when", "if", "then", "with", "for", "from", "to", "in", "on", "at",
     "of", "the", "a", "an", "like", "about", "into", "while", "although",
     "though", "however", "actually", "basically", "meaning", "whether",
+    "uh", "um", "er", "bisa",
 }
 
 _WEAK_OPENING_WORDS: Set[str] = {
@@ -48,10 +49,13 @@ _CONTINUATION_OPENERS: Set[str] = {
     "sementara", "padahal", "akhirnya", "soalnya", "maksudnya", "contohnya",
     "artinya", "apalagi", "nah", "terus", "trus", "lalu", "bahkan", "malah",
     "cuman", "cuma", "kecuali", "sehingga", "makannya", "misalnya",
+    "sedangkan", "ternyata", "hasilnya", "efeknya", "intinya",
+    "kesimpulannya", "buktinya", "masalahnya", "ngapain", "kenapa",
+    "ujungnya", "akhirnya", "solusinya", "caranya", "contoh",
     # English argument / explanation / contrast continuations
     "but", "because", "however", "though", "although", "instead", "meanwhile",
     "while", "so", "then", "actually", "basically", "meaning", "plus",
-    "except", "otherwise", "therefore", "which",
+    "except", "otherwise", "therefore", "which", "if",
 }
 
 _CONTINUATION_TWO_WORD_OPENERS: Set[Tuple[str, str]] = {
@@ -59,6 +63,9 @@ _CONTINUATION_TWO_WORD_OPENERS: Set[Tuple[str, str]] = {
     ("that's", "why"), ("thats", "why"), ("which", "means"), ("in", "fact"),
     ("for", "example"), ("on", "top"), ("not", "only"), ("the", "problem"),
     ("the", "thing"), ("and", "then"), ("so", "basically"),
+    ("nah", "itu"), ("itu", "dia"), ("hasil", "akhirnya"),
+    ("ujung", "ujungnya"), ("turns", "out"), ("the", "result"),
+    ("and", "that's"), ("and", "thats"), ("so", "the"),
 }
 
 _SHORT_SETUP_RESPONSES: Set[str] = {
@@ -67,9 +74,30 @@ _SHORT_SETUP_RESPONSES: Set[str] = {
     "why", "contoh", "misalnya", "serius", "beneran", "really", "right",
     "yeah", "yes", "no", "nope", "exactly", "listen", "look", "watch",
     "ready", "siap", "lanjut", "terus", "bentar", "coba", "gini",
+    "gitu", "betul", "hmm", "hm", "setuju", "mantap",
 }
 
 _OPEN_DEMONSTRATIVES: Set[str] = {"ini", "itu", "these", "those", "this"}
+
+# Short listener reactions that sit between a setup and its payoff in podcasts.
+# A clip must neither end on one (when a new topic follows) nor stop before one
+# when the real continuation is right behind it ("...gitu. Iya. Sedangkan...").
+_BACKCHANNEL_TOKENS: Set[str] = {
+    "iya", "ya", "yap", "yep", "oke", "ok", "okay", "gitu", "betul",
+    "bener", "benar", "hmm", "hm", "nah", "setuju", "mantap", "siap",
+    "yeah", "yes", "right", "exactly", "sure", "wow", "nice", "true",
+    "uh", "um", "eh", "oh", "ah", "apa", "tuh", "nih", "kan", "dong",
+}
+
+# Endings that announce a payoff/example/list that has not arrived yet.
+_SETUP_ENDING_RE = re.compile(
+    r"(not even joking|i'?m serious|seriously though|nggak bercanda|"
+    r"gua serius|serius ini|dengerin ini|listen to this|"
+    r"ada (?:tiga|dua|empat|lima|\d+) (?:hal|cara|alasan|poin)|"
+    r"there are (?:three|two|four|five|\d+) (?:things|ways|reasons)|"
+    r"^(?:pertama|kedua|ketiga|first|second|third)[,.]?$)",
+    re.IGNORECASE,
+)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9\u00C0-\u024F']+")
 _DECIMAL_RE = re.compile(r"\d+\.\d*$")
@@ -209,6 +237,24 @@ def is_orphan_tail_fragment(text: str) -> bool:
     return False
 
 
+def _norm_tokens(text: str) -> List[str]:
+    return [t.strip(".,;:!?\"'()[]{}").lower() for t in str(text or "").split() if t.strip(".,;:!?\"'()[]{}")]
+
+
+def is_backchannel_segment(text: str) -> bool:
+    """True for short listener reactions ('Iya.', 'Oke.', 'Gitu.', 'Yeah.') between setup and payoff."""
+    toks = _norm_tokens(text)
+    return bool(toks) and len(toks) <= 3 and all(t in _BACKCHANNEL_TOKENS for t in toks)
+
+
+def has_setup_ending(text: str) -> bool:
+    """True when a segment announces a payoff/example/list that has not landed yet."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned:
+        return False
+    return bool(_SETUP_ENDING_RE.search(cleaned))
+
+
 def has_weak_opening(text: str, prev_text: str = "", prev_gap: float = 1.0) -> bool:
     """True when a clip opening begins mid-clause or as an orphan tail of the previous sentence."""
     cleaned = str(text or "").strip()
@@ -216,14 +262,26 @@ def has_weak_opening(text: str, prev_text: str = "", prev_gap: float = 1.0) -> b
         return True
     if is_orphan_tail_fragment(cleaned):
         return True
+    if is_backchannel_segment(cleaned):
+        return True
     toks = cleaned.split()
     first_raw = toks[0].strip("\"'([{")
     first_low = first_raw.rstrip(".,;:!?").lower()
     prev_closed = not prev_text or ends_sentence(prev_text)
-    if not prev_closed and prev_gap < 0.45:
+    if not prev_closed:
+        # A lowercase fragment after an unclosed sentence is mid-thought no
+        # matter how long the breath pause was (podcast pauses exceed 0.45s).
         if first_raw and first_raw[0].islower():
             return True
-        if first_low in _WEAK_OPENING_WORDS:
+        if first_low in _WEAK_OPENING_WORDS and prev_gap < 1.5:
+            return True
+    # Answer-shaped opening right after a question needs the question as setup.
+    if prev_text and is_question_ending(prev_text) and prev_gap < 1.0:
+        if first_low in {
+            "iya", "betul", "karena", "karna", "soalnya", "itu", "ini",
+            "dia", "mereka", "yes", "yeah", "because", "it", "they",
+            "he", "she", "that",
+        }:
             return True
     return False
 
@@ -252,8 +310,6 @@ def next_segment_continues_thought(
     curr_closed: bool = False,
 ) -> bool:
     """Look-ahead guard: True when next segment tightly continues the current argument or punchline."""
-    if gap_after >= 0.70:
-        return False
     cleaned = str(next_text or "").strip()
     if not cleaned:
         return False
@@ -263,13 +319,99 @@ def next_segment_continues_thought(
     norm_toks = [t for t in norm_toks if t]
     if not norm_toks:
         return False
-    if not curr_closed and has_punctuation and gap_after < 0.45 and first_raw and first_raw[0].islower():
+    # Strong continuation openers count even after a long breath pause;
+    # the old >=0.70s veto cut clips mid-sentence (payoff after a 0.95s gap).
+    if norm_toks[0] in _CONTINUATION_OPENERS and gap_after < 2.5:
         return True
-    if norm_toks[0] in _CONTINUATION_OPENERS:
+    if len(norm_toks) >= 2 and (norm_toks[0], norm_toks[1]) in _CONTINUATION_TWO_WORD_OPENERS and gap_after < 2.5:
         return True
-    if len(norm_toks) >= 2 and (norm_toks[0], norm_toks[1]) in _CONTINUATION_TWO_WORD_OPENERS:
+    # An unclosed sentence followed by a lowercase fragment is the same
+    # thought even after a long breath pause ("Sedangkan kalau lu bisa"
+    # ...2.8s... "invest di yourself").
+    # Punctuated transcripts only: in unpunctuated ASR every segment looks
+    # unclosed, and pause valleys (handled by the caller) are the signal.
+    if not curr_closed and has_punctuation and first_raw and first_raw[0].islower() and gap_after < 3.0:
         return True
     return False
+
+
+def _continuation_ahead(
+    segments: Sequence[Dict], idx: int, hi_bound: int, *, has_punctuation: bool = True
+) -> bool:
+    """True when the thought continues right after idx, looking through backchannels.
+
+    Podcast payoff often sits 2-4 segments past a clean-looking ending, masked
+    by listener reactions: "...gitu. Iya. Sedangkan kalau lu bisa..." or
+    "...nyerah duluan. Iya. Gitu. Ngapain saya mengejar... Nah itu dia...".
+    Checking only idx+1 (the old guard) misses both.
+    """
+    txt = str(segments[idx].get("text") or "")
+    curr_closed = ends_sentence(txt)
+    j = idx + 1
+    skipped = 0
+    while j <= hi_bound and skipped < 3 and is_backchannel_segment(str(segments[j].get("text") or "")):
+        j += 1
+        skipped += 1
+    if j > hi_bound:
+        return False
+    # Gap is measured from the segment right before the continuation (often
+    # a backchannel), not from idx, whose distance includes backchannel time.
+    gap = max(0.0, float(segments[j]["start"]) - float(segments[j - 1]["end"]))
+    # A short closed punchline followed after a long pause by "But/Tapi..."
+    # is usually a transition to the next beat, not a missing payoff.
+    next_toks = _norm_tokens(str(segments[j].get("text") or ""))
+    if (
+        curr_closed and skipped == 0 and gap > 0.9
+        and float(segments[idx]["end"]) - float(segments[idx]["start"]) < 3.5
+        and next_toks and next_toks[0] in {"but", "tapi", "tetapi"}
+    ):
+        return False
+    if next_segment_continues_thought(
+        str(segments[j].get("text") or ""), gap,
+        has_punctuation=has_punctuation, curr_closed=curr_closed,
+    ):
+        return True
+    # Strong payoff marker a couple of segments further out, still in the
+    # same breath of the argument (e.g. rhetorical question, then "Nah itu dia").
+    if skipped:
+        for k in range(j + 1, min(hi_bound, j + 2) + 1):
+            toks = _norm_tokens(str(segments[k].get("text") or ""))
+            if len(toks) >= 2 and (toks[0], toks[1]) in _CONTINUATION_TWO_WORD_OPENERS:
+                if float(segments[k]["start"]) - float(segments[idx]["end"]) < 12.0:
+                    return True
+    return False
+
+
+def boundary_flags(segments: Sequence[Dict], first: int, last: int) -> List[str]:
+    """Machine-readable reasons a clip boundary still looks truncated (QA gate / meta)."""
+    n = len(segments)
+    if n == 0 or first < 0 or last >= n or first > last:
+        return ["invalid_bounds"]
+    flags: List[str] = []
+    open_txt = str(segments[first].get("text") or "")
+    prev_txt = str(segments[first - 1].get("text") or "") if first > 0 else ""
+    prev_gap = (
+        max(0.0, float(segments[first]["start"]) - float(segments[first - 1]["end"]))
+        if first > 0 else 9.9
+    )
+    if is_backchannel_segment(open_txt):
+        flags.append("backchannel_opening")
+    elif has_weak_opening(open_txt, prev_txt, prev_gap):
+        flags.append("weak_opening")
+    close_txt = str(segments[last].get("text") or "")
+    if is_question_ending(close_txt):
+        flags.append("question_ending")
+    if has_hanging_ending(close_txt) and not is_question_ending(close_txt):
+        flags.append("hanging_ending")
+    if is_backchannel_segment(close_txt):
+        flags.append("backchannel_ending")
+    elif is_short_setup_ending(close_txt):
+        flags.append("short_setup_ending")
+    if has_setup_ending(close_txt):
+        flags.append("setup_ending")
+    if last + 1 < n and _continuation_ahead(segments, last, n - 1):
+        flags.append("continuation_ahead")
+    return flags
 
 
 def refine_clip_segment_bounds(
@@ -280,20 +422,28 @@ def refine_clip_segment_bounds(
     min_s: float = 15.0,
     target_max_s: float = 60.0,
     soft_max_s: float = 75.0,
+    hard_max_s: Optional[float] = None,
+    extend_budget_s: float = 18.0,
     window_start: int = 0,
     window_stop: Optional[int] = None,
     peak_idx: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Snap [first, last] cleanly to natural sentence starts and complete non-hanging endings.
 
-    Prevents starting on leftover 1-2 word tails ('harusnya.') or mid-clause connectors, and
-    prevents ending mid-question, on short setup responses ('Oke.', 'Semenit.'), or right before
-    a tightly attached continuation ('Tapi...', 'Karena...', 'Makanya...'), while honoring
-    soft_max_s and preserving peak_idx inside [first, last].
+    Prevents starting on leftover 1-2 word tails ('harusnya.'), backchannels
+    ('Hmm.') or mid-clause fragments, and prevents ending mid-question, on
+    short setup responses ('Oke.', 'Semenit.'), on setup phrases whose payoff
+    has not landed ('I'm not even joking.'), or right before a continuation —
+    including continuations masked by backchannels ('Iya. Sedangkan...').
+    Completeness extensions may run past soft_max_s up to hard_max_s
+    (default: soft_max_s) within an extend_budget_s window, so a payoff at
+    65-80s is kept instead of truncated.
+    Preserves peak_idx inside [first, last] when given.
     """
     n = len(segments)
     if n == 0:
         return 0, 0
+    hard_max = max(soft_max_s, float(hard_max_s)) if hard_max_s else soft_max_s
     lo_bound = max(0, int(window_start))
     hi_bound = min(n - 1, (int(window_stop) - 1) if window_stop is not None else (n - 1))
     first = max(lo_bound, min(hi_bound, int(first)))
@@ -323,7 +473,7 @@ def refine_clip_segment_bounds(
         return max(0.0, float(segments[idx]["start"]) - float(segments[idx - 1]["end"]))
 
     probe_lo = max(lo_bound, first - 2)
-    probe_hi = min(hi_bound + 1, last + 6)
+    probe_hi = min(hi_bound + 1, last + 8)
     has_punctuation = any(ends_sentence(str(segments[k].get("text") or "")) for k in range(probe_lo, probe_hi))
     has_pause_valleys = any(
         _gap_after(k) >= 0.45 for k in range(probe_lo, min(hi_bound, probe_hi))
@@ -333,14 +483,19 @@ def refine_clip_segment_bounds(
         txt = str(segments[idx].get("text") or "")
         if is_question_ending(txt) or has_hanging_ending(txt):
             return True
+        if has_setup_ending(txt):
+            return True
         gap_next = _gap_after(idx)
         if idx + 1 <= hi_bound:
             if is_short_setup_ending(txt) and gap_next < 1.25:
-                return True
-            nxt_txt = str(segments[idx + 1].get("text") or "")
-            if next_segment_continues_thought(
-                nxt_txt, gap_next, has_punctuation=has_punctuation, curr_closed=ends_sentence(txt)
-            ):
+                # A trailing backchannel before a NEW topic is trimmed by the
+                # caller, not extended into; it is only "bad" here when the
+                # thought actually continues behind it.
+                if not is_backchannel_segment(txt):
+                    return True
+                if _continuation_ahead(segments, idx, hi_bound, has_punctuation=has_punctuation):
+                    return True
+            if _continuation_ahead(segments, idx, hi_bound, has_punctuation=has_punctuation):
                 return True
         if has_punctuation and not ends_sentence(txt) and gap_next < 0.35:
             return True
@@ -349,25 +504,28 @@ def refine_clip_segment_bounds(
             return True
         return False
 
-    # 1. Starting Guard: drop orphan tail fragments or snap weak mid-clause openings
-    for _ in range(2):
+    # 1. Starting Guard: drop orphan/backchannel openings or snap weak mid-clause openings
+    for _ in range(4):
         if first >= last:
             break
         cur_txt = str(segments[first].get("text") or "")
         prev_txt = str(segments[first - 1].get("text") or "") if first > 0 else ""
         prev_gap = _gap_before(first)
-        if is_orphan_tail_fragment(cur_txt):
+        if is_orphan_tail_fragment(cur_txt) or is_backchannel_segment(cur_txt):
             if (eff_peak is None or first + 1 <= eff_peak) and first + 1 <= last and _span(first + 1, last) >= min_s * 0.85:
                 first += 1
                 continue
         if has_punctuation and has_weak_opening(cur_txt, prev_txt, prev_gap):
-            # Prefer stepping back 1-2 segments to the true start of this sentence if within soft_max_s
+            # Prefer stepping back up to 4 segments / 12s to the true start
+            # of this sentence or its setup question, within hard_max.
             stepped_back = False
-            for back in (1, 2):
+            for back in (1, 2, 3, 4):
                 cand = first - back
                 if cand < lo_bound:
                     break
-                if _span(cand, last) > soft_max_s:
+                if float(segments[first]["start"]) - float(segments[cand]["start"]) > 12.0:
+                    break
+                if _span(cand, last) > hard_max:
                     break
                 cand_prev = str(segments[cand - 1].get("text") or "") if cand > 0 else ""
                 if not has_weak_opening(str(segments[cand].get("text") or ""), cand_prev, _gap_before(cand)):
@@ -419,19 +577,43 @@ def refine_clip_segment_bounds(
         else:
             break
 
-    # 4. Ending Guard: never stop on an unanswered question, connector, or mid-sentence tight run
-    max_extra = 8 if is_question_ending(str(segments[last].get("text") or "")) else 6
-    extra_used = 0
-    while extra_used < max_extra and _is_bad_end(last):
-        if last + 1 <= hi_bound and _span(first, last + 1) <= soft_max_s:
-            last += 1
-            extra_used += 1
-        else:
+    # 4. Ending Guard: extend through questions, connectors, setup phrases
+    # and backchannel-masked continuations until the payoff lands. Budget is
+    # in seconds, not segments (6 segments = 12s in ID podcasts, 27s in a
+    # slow English talk), and completeness may pass soft_max_s to hard_max.
+    budget = extend_budget_s * 1.5 if is_question_ending(str(segments[last].get("text") or "")) else extend_budget_s
+    extend_start_end = float(segments[last]["end"])
+    while _is_bad_end(last):
+        if last + 1 > hi_bound:
             break
+        if _span(first, last + 1) > hard_max:
+            break
+        cur_txt = str(segments[last].get("text") or "")
+        closing_sentence = is_question_ending(cur_txt) or has_hanging_ending(cur_txt)
+        if float(segments[last + 1]["end"]) - extend_start_end > budget and not closing_sentence:
+            break
+        if float(segments[last + 1]["end"]) - extend_start_end > budget * 2.5:
+            break
+        last += 1
 
-    # Normal path: keep extension position without trimming back past orig_last / peak.
-    # Over-ceiling path: trim back only while respecting min_s and peak invariant.
-    if was_over_soft_max and _is_bad_end(last):
+    # 5. Never end on a trailing backchannel when a new topic follows: trim
+    # it (and any stack of them) if the clip stays healthy without it and
+    # the peak stays inside.
+    while last > first and is_backchannel_segment(str(segments[last].get("text") or "")):
+        if _span(first, last - 1) < min_s * 0.85:
+            break
+        if eff_peak is not None and last - 1 < eff_peak:
+            break
+        if _is_bad_end(last - 1):
+            break
+        last -= 1
+
+    # If still syntactically bad at the ceiling, trim back to the nearest
+    # complete non-question sentence >= min_s, respecting the peak.
+    # Semantic flags (setup phrase, continuation ahead) keep the longer
+    # version: truncating further only loses more of the moment, and
+    # boundary_flags() reports it for QA.
+    if is_question_ending(str(segments[last].get("text") or "")) or has_hanging_ending(str(segments[last].get("text") or "")) or (was_over_soft_max and _is_bad_end(last)):
         min_trim = max(first, min_keep_last)
         for back_idx in range(last - 1, min_trim - 1, -1):
             if _span(first, back_idx) < min_s:

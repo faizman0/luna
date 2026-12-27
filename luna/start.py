@@ -24,8 +24,12 @@ import webbrowser
 
 from .updater import RESTART_EXIT_CODE
 
-HOST = "127.0.0.1"
-DEFAULT_PORT = 8000
+# Bind address: 127.0.0.1 serves only this laptop. Set LUNA_HOST=0.0.0.0
+# to also reach Luna from other devices on the same Wi-Fi (e.g. your phone
+# at http://<laptop-LAN-IP>:9000). Only do that on a trusted network:
+# with 0.0.0.0 anyone on that Wi-Fi can open Luna, it has no login.
+HOST = os.getenv("LUNA_HOST", "127.0.0.1").strip() or "127.0.0.1"
+DEFAULT_PORT = 9000
 PORTS_TO_TRY = 20
 
 
@@ -68,6 +72,16 @@ def choose_port(requested: int, fixed: bool) -> tuple[int, bool]:
         if luna_answers(port):
             return port, True
     raise SystemExit(f"No free port between {requested} and {requested + PORTS_TO_TRY - 1}. Set LUNA_PORT.")
+
+
+def _lan_ip() -> str:
+    """Best-effort LAN IP of this machine (connect() on a UDP socket sends nothing)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except OSError:
+        return ""
 
 
 def open_browser_when_ready(url: str) -> None:
@@ -140,6 +154,12 @@ def main() -> int:
     if port != requested:
         print(f"Port {requested} is busy, using {port} instead.")
     print(f"Opening {url}. Press Ctrl+C to stop.")
+    if HOST == "0.0.0.0":
+        lan = _lan_ip()
+        if lan:
+            print(f"Also on this Wi-Fi: http://{lan}:{port} — open this on your phone.")
+        else:
+            print("LAN mode on: open http://<this Mac's Wi-Fi IP>:<port> on your phone.")
     os.environ["LUNA_PORT"] = str(port)  # the startup banner reads it
     return run_supervised_server(port, url, no_browser=no_browser)
 
